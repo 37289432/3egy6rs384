@@ -1619,13 +1619,14 @@ function poseMatrices(P, t) {
 async function loadPose() {
   if (poseData) return poseData;
   if (!poseLoading) poseLoading = (async () => {
-    const res = await fetch('pose.bin.gz');
+    const res = await fetch('pose.bin.gz?v=bb4df84164');   // versioned, so a stored copy of an older file is never reused
     if (!res.ok) throw new Error('자세 파일을 받지 못했습니다');
     let bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes[0] !== 0x1f) bytes = b64bytes(bytes);
     const buf = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
     const u8 = new Uint8Array(buf), dv = new DataView(buf);
     const n = dv.getUint32(4, true); let p = 8;
+    if (String.fromCharCode(u8[0], u8[1], u8[2], u8[3]) !== 'POSE' || n !== allMeshes.length) throw new Error('자세 파일이 모델과 맞지 않습니다');
     const entries = [];
     const add = (geo, w, live) => {
       if (!w.some(x => x)) return null;
@@ -1672,6 +1673,7 @@ async function loadPose() {
       skinUnion.frustumCulled = skinDepth.frustumCulled = false;
     }
     INST.forEach(m => { m.p0 = m.pos.clone(); m.n0 = m.n.clone(); m.v0 = m.v.clone(); });
+    if (p !== u8.length) throw new Error('자세 파일이 모델과 맞지 않습니다');
     poseData = entries;
     return entries;
   })();
