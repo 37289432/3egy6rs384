@@ -563,7 +563,7 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, 1, 3000);
 camera.position.set(0, 95, 330);
 scene.add(camera);
-scene.add(new THREE.HemisphereLight(lin(0xf4f6ff), lin(0x4a4642), 0.6));   // sky / ground bounce
+scene.add(new THREE.HemisphereLight(lin(0xf4f6ff), lin(0x4a4642), 0.42));   // sky / ground bounce
 const head = new THREE.DirectionalLight(lin(0xfff4e8), 1.75);                       // warm key, upper right of the camera
 head.position.set(0.55, 0.75, 0.85);
 const fill = new THREE.DirectionalLight(lin(0xe6eeff), 0.3);                      // cool fill from the left
@@ -596,6 +596,106 @@ const MAT = {
   bone: new THREE.MeshStandardMaterial({ color: lin(0xd8cbb0), roughness: 0.7, metalness: 0 }),
   pick: new THREE.MeshStandardMaterial({ color: lin(0x2f4e9e), emissive: lin(0x14214d), roughness: 0.5, metalness: 0, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -12 })
 };
+/* ---------- look: soft studio reflections, muscle fibres, bone surface ---------- */
+// image-based light: a small procedural studio (bright soft boxes over a grey room) prefiltered once, so muscle, tendon
+// and bone get soft reflections and shading from every side instead of three flat lights only
+function studioEnvironment() {
+  const env = new THREE.Scene();
+  const room = new THREE.Mesh(new THREE.SphereGeometry(50, 32, 16), new THREE.MeshBasicMaterial({ side: THREE.BackSide, vertexColors: true }));
+  const pa = room.geometry.attributes.position, col = new Float32Array(pa.count * 3);
+  for (let i = 0; i < pa.count; i++) { const t = pa.getY(i) / 50 * 0.5 + 0.5, v = 0.08 + 0.32 * t; col[i * 3] = v; col[i * 3 + 1] = v; col[i * 3 + 2] = v * 1.04; }
+  room.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  env.add(room);
+  [[[0, 40, 10], [60, 6, 60], 3.2], [[38, 12, 30], [4, 28, 34], 2.2], [[-40, 8, 20], [4, 22, 30], 1.2], [[0, 15, -42], [40, 18, 4], 1.4]].forEach(([p, s, k]) => {
+    const box = new THREE.Mesh(new THREE.BoxGeometry(...s), new THREE.MeshBasicMaterial({ color: new THREE.Color(k, k * 0.98, k * 0.95) }));
+    box.position.set(...p); env.add(box);
+  });
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(env, 0.035).texture;
+  pm.dispose(); requestRender();
+}
+const GLSL_VNOISE = `
+float qHash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float qNoise(vec3 x) {
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(qHash(i), qHash(i + vec3(1,0,0)), f.x), mix(qHash(i + vec3(0,1,0)), qHash(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(qHash(i + vec3(0,0,1)), qHash(i + vec3(1,0,1)), f.x), mix(qHash(i + vec3(0,1,1)), qHash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+vec3 qBump(vec3 normal, float h, float k) {
+  // perturb the normal by the screen-space gradient of h (no tangents needed)
+  vec3 dpx = dFdx(-vViewPosition), dpy = dFdy(-vViewPosition);
+  float hx = dFdx(h), hy = dFdy(h);
+  vec3 r1 = cross(dpy, normal), r2 = cross(normal, dpx);
+  float det = dot(dpx, r1);
+  vec3 grad = sign(det) * (hx * r1 + hy * r2);
+  return normalize(abs(det) * normal - k * grad);
+}`;
+// muscle: fine fibres running along each muscle's long axis, with slight tone variation between bundles;
+// tendon: pale, glossier, with long streaks
+function applyFibreShader(mat, tendon) {
+  mat.onBeforeCompile = sh => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 fibre;\nvarying vec3 vFibPos;\nvarying vec3 vFib;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFibPos = position; vFib = fibre;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vFibPos;\nvarying vec3 vFib;\n' + GLSL_VNOISE + `
+float fibreH(vec3 p, vec3 f, float across, float along) {
+  vec3 a = normalize(abs(f.y) < 0.9 ? cross(f, vec3(0.0, 1.0, 0.0)) : cross(f, vec3(1.0, 0.0, 0.0))), b = cross(f, a);
+  vec3 q = vec3(dot(p, a) * across, dot(p, b) * across, dot(p, f) * along);
+  return qNoise(q) * 0.65 + qNoise(q * 2.1 + 7.3) * 0.35;
+}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        vec3 fdir = length(vFib) > 0.5 ? normalize(vFib) : vec3(0.0, 1.0, 0.0);
+        float bundle = qNoise(vFibPos * 0.35 + 3.1);
+        float fib = fibreH(vFibPos, fdir, ${tendon ? '3.0' : '5.5'}, ${tendon ? '0.12' : '0.35'});
+        diffuseColor.rgb *= ${tendon ? 'mix(0.93, 1.05, fib)' : 'mix(0.84, 1.08, fib) * mix(0.94, 1.05, bundle)'};`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        { vec3 sp = vFibPos * 5.5; float fw = length(fwidth(sp)); float fade = 1.0 - smoothstep(0.3, 0.9, fw);
+          if (fade > 0.0) normal = qBump(normal, fibreH(vFibPos, fdir, ${tendon ? '3.0' : '5.5'}, ${tendon ? '0.12' : '0.35'}), ${tendon ? '0.012' : '0.03'} * fade); }`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor * mix(0.85, 1.15, fib), 0.15, 1.0);`);
+  };
+  mat.customProgramCacheKey = () => tendon ? 'tendon-fibre-1' : 'muscle-fibre-1';
+  mat.needsUpdate = true; return mat;
+}
+// bone: ivory with faint mottling and a fine porous relief
+function applyBoneShader(mat) {
+  mat.onBeforeCompile = sh => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vBonePos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvBonePos = position;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vBonePos;\n' + GLSL_VNOISE)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        float bm = qNoise(vBonePos * 0.5) * 0.6 + qNoise(vBonePos * 1.7) * 0.4;
+        diffuseColor.rgb *= mix(vec3(0.9, 0.88, 0.84), vec3(1.04, 1.03, 1.0), bm);`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        { vec3 sp = vBonePos * 4.0; float fw = length(fwidth(sp)); float fade = 1.0 - smoothstep(0.3, 0.9, fw);
+          if (fade > 0.0) normal = qBump(normal, qNoise(sp) * 0.6 + qNoise(sp * 2.7) * 0.4, 0.02 * fade); }`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor * mix(0.85, 1.12, bm), 0.2, 1.0);`);
+  };
+  mat.customProgramCacheKey = () => 'bone-surface-1';
+  mat.needsUpdate = true; return mat;
+}
+applyFibreShader(MAT.muscle, false); applyFibreShader(MAT.tendon, true); applyBoneShader(MAT.bone);
+MAT.muscle.envMapIntensity = 0.55; MAT.tendon.envMapIntensity = 0.7; MAT.bone.envMapIntensity = 0.5;
+MAT.skin.envMapIntensity = MAT.skinGhost.envMapIntensity = 0.3; MAT.pick.envMapIntensity = 0.4;
+MAT.muscle.roughness = 0.5; MAT.muscle.color = lin(0x9e3029);
+function fibreAttribute(g) {
+  // a muscle's fibre direction ≈ its long axis (principal axis of its vertices)
+  if (g.attributes.fibre) return;
+  const P = g.attributes.position.array, n = P.length / 3;
+  let mx = 0, my = 0, mz = 0; for (let i = 0; i < n; i++) { mx += P[i * 3]; my += P[i * 3 + 1]; mz += P[i * 3 + 2]; }
+  mx /= n; my /= n; mz /= n;
+  let xx = 0, xy = 0, xz = 0, yy = 0, yz = 0, zz = 0;
+  for (let i = 0; i < n; i++) { const x = P[i * 3] - mx, y = P[i * 3 + 1] - my, z = P[i * 3 + 2] - mz; xx += x * x; xy += x * y; xz += x * z; yy += y * y; yz += y * z; zz += z * z; }
+  let v = [1, 1, 1];
+  for (let k = 0; k < 24; k++) { const a = xx * v[0] + xy * v[1] + xz * v[2], b = xy * v[0] + yy * v[1] + yz * v[2], c = xz * v[0] + yz * v[1] + zz * v[2]; const l = Math.hypot(a, b, c) || 1; v = [a / l, b / l, c / l]; }
+  const f = new Float32Array(n * 3); for (let i = 0; i < n; i++) { f[i * 3] = v[0]; f[i * 3 + 1] = v[1]; f[i * 3 + 2] = v[2]; }
+  g.setAttribute('fibre', new THREE.BufferAttribute(f, 3));
+}
+
 function applyTheme() {
   const c = tokenColor('--canvas');
   renderer.setClearColor(c, 1);
@@ -944,7 +1044,7 @@ function setMode(m) {
   groups.skin.visible = m === 'skin' || m === 'overlay';
   groups.muscle.visible = m === 'muscle' || m === 'overlay';
   groups.bone.visible = m === 'bone';
-  [groups.muscle, groups.bone].forEach(gr => { if (gr.visible && !gr.userData.normalsReady) { gr.traverse(o => { if (o.isMesh && !o.geometry.attributes.normal) o.geometry.computeVertexNormals(); }); gr.userData.normalsReady = true; } });
+  [groups.muscle, groups.bone].forEach(gr => { if (gr.visible && !gr.userData.normalsReady) { gr.traverse(o => { if (o.isMesh && !o.geometry.attributes.normal) o.geometry.computeVertexNormals(); if (o.isMesh && o.userData.layer === 'muscle') fibreAttribute(o.geometry); }); gr.userData.normalsReady = true; } });
   const ghost = m === 'overlay';
   skinView.visible = groups.skin.visible;
   if (skinUnion) { skinUnion.material = ghost ? MAT.skinGhost : MAT.skin; skinUnion.renderOrder = ghost ? 2 : 0; skinDepth.visible = ghost; }
@@ -1647,7 +1747,7 @@ function poseMatrices(P, t) {
 async function loadPose() {
   if (poseData) return poseData;
   if (!poseLoading) poseLoading = (async () => {
-    const res = await fetch('pose.bin.gz?v=7c8a101199');   // versioned, so a stored copy of an older file is never reused
+    const res = await fetch('pose.bin.gz?v=75ef6187a7');   // versioned, so a stored copy of an older file is never reused
     if (!res.ok) throw new Error('자세 파일을 받지 못했습니다');
     let bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes[0] !== 0x1f) bytes = b64bytes(bytes);
@@ -2093,6 +2193,7 @@ new MutationObserver(applyTheme).observe(document.documentElement, { attributes:
     applyMarkerTheme(); buildMarkers();
     document.getElementById('loading').hidden = true;
     window.__atlasReady = true;
+    setTimeout(studioEnvironment, 60);   // reflections are built after the first picture, so they never delay loading
   } catch (err) {
     document.querySelector('#loading strong').textContent = '모델을 불러오지 못했습니다';
     document.getElementById('loadText').textContent = err.message;
