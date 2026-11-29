@@ -1663,6 +1663,7 @@ function resultBox(ok, msg) {
   box.append(el('p', 'qz-verdict', ok ? '정답' : '오답'), el('p', 'qz-detail', msg));
   const loc = el('p', 'qz-loc', quiz.target.pt.loc); box.append(loc);
   const nd = needleBox(quiz.target.pt); if (nd) box.append(nd);
+  const tgt = quiz.target; requestAnimationFrame(() => showNeedleArrow(tgt));
   const row = el('div', 'qz-actions');
   const nx = el('button', 'primary', '다음 문제'); nx.type = 'button'; nx.addEventListener('click', quizNext);
   const dt = el('button', null, '혈 카드 보기'); dt.type = 'button';
@@ -2171,6 +2172,7 @@ function examReveal(it, fly) {
   box.append(el('p', 'qz-detail', `${it.pt.ko} ${it.pt.hanja} (${xcode(it.pt.code)})`), el('p', 'qz-loc', it.pt.loc));
   if (it.pt.how) box.append(el('p', 'qz-loc', '취혈법: ' + it.pt.how));
   const nd = needleBox(it.pt); if (nd) box.append(nd);
+  requestAnimationFrame(() => showNeedleArrow(it.inst));
   const row = el('div', 'qz-actions');
   const nxt = exam.items.findIndex(x => x.pt && x.state === 'todo');
   if (nxt >= 0) { const b = el('button', 'primary', `제${exam.items[nxt].r.no}문항으로`); b.type = 'button'; b.addEventListener('click', () => examActivate(nxt)); row.append(b); }
@@ -2214,7 +2216,61 @@ function needleBox(pt) {
   const p = el('p', 'qz-loc'); p.append(el('b', null, '자침법 '), document.createTextNode(needleText(pt.needle)));
   if (tags.childNodes.length) box.append(tags);
   box.append(p);
+  const dn = needleDirNote(pt); if (dn) box.append(el('p', 'qz-hint nd-note', dn));
   return box;
+}
+/* small arrow for oblique / transverse needling: the angle from the lecture (사자 ≈45°, 횡자 ≈15°) and the direction the
+   text names ("바깥쪽으로", "內關을 향해" …). Points whose text gives no direction get none, unless the usual textbook
+   direction is clear (then the note says so). */
+const NEEDLE_DIR = {
+  LU1: ['사자', 45, 'lat', '바깥쪽으로'], LU2: ['사자', 45, 'lat', '가슴 바깥쪽으로'],
+  LU7: ['사자', 30, 'prox', '팔꿈치 쪽으로', 1],
+  LI4: ['사자', 30, 'prox', '머리·얼굴 질환: 둘째손허리뼈를 따라'], LI20: ['사자', 45, 'up', '위쪽으로'],
+  SI3: ['투자', 0, { to: 'LI4' }, '손가락 경련: 합곡 쪽으로'], SI6: ['사자', 0, { to: 'PC6' }, '내관 쪽으로'],
+  SI17: ['사자', 45, ['med', 'up'], '혀뿌리 쪽으로'], SI18: ['사자', 45, 'down', '아래턱 쪽으로'], SI19: ['사자', 45, 'down', '입을 벌리고 약간 아래쪽으로'],
+  PC1: ['사자', 45, 'lat', '바깥쪽으로'], PC6: ['사자', 45, 'prox', '몸통 질환: 몸통 쪽으로'],
+  TE3: ['사자', 45, 'prox', '손목 쪽으로'], TE4: ['횡자', 15, 'dist', '손가락 쪽으로'], TE5: ['투자', 0, { to: 'PC6' }, '내관 쪽으로'],
+  TE14: ['사자', 45, 'down', '아래쪽으로'], TE15: ['사자', 45, 'down', '어깨뼈가시 쪽으로'], TE19: ['사자', 30, 'back', '뒤쪽으로'],
+  TE21: ['사자', 45, 'down', '입을 벌리고 아래쪽(청궁 쪽)으로'], TE23: ['횡자', 15, 'back', '피하를 따라 뒤쪽으로'],
+  CV15: ['사자', 45, 'down', '아래쪽으로'], CV17: ['횡자', 15, 'down', '피하를 따라 아래쪽으로'],
+  CV16: ['횡자', 15, 'down', '피하를 따라 아래쪽으로', 1], CV18: ['횡자', 15, 'down', '피하를 따라 아래쪽으로', 1],
+  CV19: ['횡자', 15, 'down', '피하를 따라 아래쪽으로', 1], CV20: ['횡자', 15, 'down', '피하를 따라 아래쪽으로', 1],
+  CV21: ['횡자', 15, 'down', '피하를 따라 아래쪽으로', 1], CV22: ['횡자', 15, 'down', '직자 2~3푼 뒤 아래로 방향을 바꿔'],
+  CV23: ['사자', 45, ['up', 'back'], '위쪽 혀뿌리 쪽으로'],
+};
+function needleDirNote(pt) {
+  const d = NEEDLE_DIR[pt.code]; if (!d) return null;
+  return `화살표: ${d[0]}${d[1] ? ' 약 ' + d[1] + '°' : ''} · ${d[3]}` + (d[4] ? ' (강의자료엔 방향이 없어 일반 교재 기준)' : '');
+}
+function showNeedleArrow(m) {
+  const d = NEEDLE_DIR[m.pt.code]; if (!d) return;
+  const p = m.pos, n = m.n.clone().normalize(), lat = new THREE.Vector3(p.x < 0 ? -1 : 1, 0, 0);
+  const sh = new THREE.Vector3(...PIV.shoulder); if (p.x > 0) sh.x = -sh.x;
+  const basis = { up: new THREE.Vector3(0, 1, 0), down: new THREE.Vector3(0, -1, 0), front: new THREE.Vector3(0, 0, 1), back: new THREE.Vector3(0, 0, -1),
+    lat, med: lat.clone().negate(), prox: sh.clone().sub(p).normalize(), dist: p.clone().sub(sh).normalize() };
+  let dir;
+  if (d[2] && d[2].to) {   // 투자 / toward another point: straight at it
+    const t = INST.find(i => i.pt.code === d[2].to && (i.side === m.side || i.side === '정중')); if (!t) return;
+    dir = t.pos.clone().sub(p).normalize();
+  } else {
+    const t = [].concat(d[2]).reduce((a, k) => a.add(basis[k]), new THREE.Vector3());
+    t.addScaledVector(n, -t.dot(n)); if (t.lengthSq() < 1e-6) return; t.normalize();
+    const a = THREE.MathUtils.degToRad(d[1]);
+    dir = t.multiplyScalar(Math.cos(a)).addScaledVector(n, -Math.sin(a)).normalize();   // into the body
+  }
+  const L = 3.6, head = 1.0, col = 0xf2a900;
+  const mat = new THREE.MeshBasicMaterial({ color: col, depthTest: false, transparent: true, opacity: 0.95 });
+  const g = new THREE.Group();
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, L - head, 8), mat);
+  shaft.position.y = (L - head) / 2;
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(0.34, head, 12), mat);
+  cone.position.y = L - head / 2;
+  g.add(shaft, cone);
+  // starts at the point and runs the way the needle goes (drawn over the skin, so the part under it still shows)
+  g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  g.position.copy(p).addScaledVector(n, 0.3);
+  g.renderOrder = 10; shaft.renderOrder = cone.renderOrder = 10;
+  guideGroup.add(g); requestRender();
 }
 
 /* ---------- render loop (on demand) ---------- */
