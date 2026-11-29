@@ -1985,14 +1985,13 @@ function poseRow(m) {
 window.__pose = { near: (x, y, z) => { const e = poseData.find(q => q.union), P = e.geo.attributes.position.array, N = e.geo.attributes.normal.array; let b = -1, bd = 1e9; for (let v = 0; v < P.length / 3; v++) { if (!e.isOut[v]) continue; const d = (P[v*3]-x)**2 + (P[v*3+1]-y)**2 + (P[v*3+2]-z)**2; if (d < bd) { bd = d; b = v; } } return [Math.sqrt(bd), [N[b*3], N[b*3+1], N[b*3+2]], [e.restN[b*3], e.restN[b*3+1], e.restN[b*3+2]], [e.w[0] ? e.w[0][b] : 0, e.w[4] ? e.w[4][b] : 0]]; }, restErr: () => { let m = 0; for (const e of poseData || []) { const a = e.geo.attributes.position.array; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - e.rest[i])); } return m; }, setPose, state: () => [poseKey, poseT], requestRender, bench: (k) => { applyPose(k, 0.3); const t0 = performance.now(); applyPose(k, 0.5); const t1 = performance.now(); finishPose(); const t2 = performance.now(); applyPose(k, 0); finishPose(); return [t1 - t0, t2 - t1]; } };
 
 /* ---------- 실기평가 모드: the practical exam's question bank, drawn and answered on the model ----------
-   One question per body region (손·팔 / 머리·목 / 몸통, numbered as on the exam sheet), a 1-minute reading timer that
-   runs on into the 3-minute 탐혈·자침 timer, and each question answered by tapping the spot on the body. */
+   One question per body region (손·팔 / 머리·목 / 몸통, numbered as on the exam sheet), a 3-minute timer, and each question answered by tapping the spot on the body. */
 const EXAM_REG = [
   { k: 'arm', no: 1, name: '손·팔·어깨', c: '#2a5bd7' },
   { k: 'leg', no: 2, name: '다리', c: '#1f9d55' },
   { k: 'head', no: 3, name: '얼굴·머리·목', c: '#d23b3b' },
   { k: 'trunk', no: 4, name: '몸통', c: '#8a5a2b' }].filter(r => ACU.points.some(p => p.ex && p.ex[0] === r.k));
-const exam = { items: null, active: -1, scope: 'all', draw: 'random', recent: [], stats: {}, note: '', timer: { phase: 1, remain: 60, running: false, last: 0 }, iv: null };
+const exam = { items: null, active: -1, scope: 'all', draw: 'random', recent: [], stats: {}, note: '', timer: { phase: 3, remain: 180, running: false, last: 0 }, iv: null };
 try {
   exam.recent = JSON.parse(localStorage.getItem('atlas-exam-recent') || '[]'); exam.scope = localStorage.getItem('atlas-exam-scope') || 'all';
   exam.draw = localStorage.getItem('atlas-exam-draw') || 'random'; exam.stats = JSON.parse(localStorage.getItem('atlas-exam-stats') || '{}');
@@ -2039,17 +2038,17 @@ function examBeep() {
       o.connect(g); g.connect(ctx.destination); o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.18); });
   } catch (e) {}
 }
-function examTimerReset() { examPause(); exam.timer.phase = 1; exam.timer.remain = 60; examClock(); }
+function examTimerReset() { examPause(); exam.timer.phase = 3; exam.timer.remain = 180; examClock(); }
 function examPause() { exam.timer.running = false; if (exam.iv) { clearInterval(exam.iv); exam.iv = null; } examClock(); }
 function examRun() {
   const T = exam.timer; if (T.running) return;
-  if (T.remain <= 0) { T.phase = 1; T.remain = 60; }
+  if (T.remain <= 0) T.remain = 180;
   T.running = true; T.last = performance.now();
   exam.iv = setInterval(() => {
     const now = performance.now(); T.remain -= (now - T.last) / 1000; T.last = now;
     if (T.remain <= 0) {
       examBeep();
-      if (T.phase === 1) { T.phase = 3; T.remain += 180; } else { T.remain = 0; examPause(); return; }
+      T.remain = 0; examPause(); return;
     }
     examClock();
   }, 200);
@@ -2060,7 +2059,7 @@ function examClock() {
   const T = exam.timer, s = Math.max(0, Math.ceil(T.remain));
   c.textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
   c.classList.toggle('warn', T.running && s <= 10);
-  const ph = document.getElementById('qzPhase'); if (ph) ph.textContent = T.phase === 1 ? '문제 확인 1분' : '탐혈·자침 3분';
+  const ph = document.getElementById('qzPhase'); if (ph) ph.textContent = '시험 시간 3분';
   const b = document.getElementById('qzRun'); if (b) { b.textContent = T.running ? '❚❚ 멈춤' : '▶ 시작'; b.setAttribute('aria-pressed', String(T.running)); }
 }
 /* panel */
