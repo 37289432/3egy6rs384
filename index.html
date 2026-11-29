@@ -222,6 +222,9 @@ body {
 .ex-scope select { font: 12.5px var(--font-ui); color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
 .ex-btn:focus-visible, .ex-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ex-draw { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qz-needle { display: grid; gap: 4px; margin-top: 2px; }
+.nd-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+.nd-tag { font: 700 12px/1 var(--font-ui); padding: 4px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); }
 .ex-rec { font-size: 11.5px; color: var(--muted); line-height: 1.35; flex: 1 1 10em; }
 .ex-link { margin-left: auto; font: 12px var(--font-ui); color: var(--muted); background: none; border: 0; text-decoration: underline; cursor: pointer; padding: 4px; }
 #toggle-quiz[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
@@ -1659,6 +1662,7 @@ function resultBox(ok, msg) {
   const box = el('div', 'qz-result ' + (ok ? 'ok' : 'no'));
   box.append(el('p', 'qz-verdict', ok ? '정답' : '오답'), el('p', 'qz-detail', msg));
   const loc = el('p', 'qz-loc', quiz.target.pt.loc); box.append(loc);
+  const nd = needleBox(quiz.target.pt); if (nd) box.append(nd);
   const row = el('div', 'qz-actions');
   const nx = el('button', 'primary', '다음 문제'); nx.type = 'button'; nx.addEventListener('click', quizNext);
   const dt = el('button', null, '혈 카드 보기'); dt.type = 'button';
@@ -2166,6 +2170,7 @@ function examReveal(it, fly) {
   if (it.state !== 'shown') box.append(el('p', 'qz-detail', `정답 위치와 ${it.dist.toFixed(1)}cm 차이 (허용 ${regionThreshold(it.pt.code).toFixed(1)}cm)`));
   box.append(el('p', 'qz-detail', `${it.pt.ko} ${it.pt.hanja} (${xcode(it.pt.code)})`), el('p', 'qz-loc', it.pt.loc));
   if (it.pt.how) box.append(el('p', 'qz-loc', '취혈법: ' + it.pt.how));
+  const nd = needleBox(it.pt); if (nd) box.append(nd);
   const row = el('div', 'qz-actions');
   const nxt = exam.items.findIndex(x => x.pt && x.state === 'todo');
   if (nxt >= 0) { const b = el('button', 'primary', `제${exam.items[nxt].r.no}문항으로`); b.type = 'button'; b.addEventListener('click', () => examActivate(nxt)); row.append(b); }
@@ -2195,6 +2200,22 @@ function examTap(x, y) {
   examReveal(it, false);
 }
 window.__exam = { exam, examActivate, examDraw, examShow };
+/* needling method shown with every quiz answer: the kinds named in the lecture text as tags, then the text itself */
+const NEEDLE_KINDS = [[/直刺|직자/, '직자'], [/斜刺|사자/, '사자'], [/橫刺|平刺|횡자|평자/, '횡자'], [/透刺|투자/, '투자'], [/點刺|점자|出血|출혈/, '점자·출혈']];
+function needleText(t) {
+  return t.replace(/直刺/g, '직자').replace(/斜刺/g, '사자').replace(/橫刺/g, '횡자').replace(/平刺/g, '평자').replace(/透刺/g, '투자')
+    .replace(/點刺/g, '점자').replace(/禁鍼/g, '금침').replace(/禁灸/g, '금구').replace(/(\d)\s*分/g, '$1푼').replace(/寸/g, '촌');
+}
+function needleBox(pt) {
+  if (!pt.needle) return null;
+  const box = el('div', 'qz-needle'), tags = el('div', 'nd-tags');
+  NEEDLE_KINDS.map(([re, k]) => [pt.needle.search(re), k]).filter(([i]) => i >= 0).sort((a, b) => a[0] - b[0])
+    .forEach(([, k]) => tags.append(el('span', 'nd-tag', k)));
+  const p = el('p', 'qz-loc'); p.append(el('b', null, '자침법 '), document.createTextNode(needleText(pt.needle)));
+  if (tags.childNodes.length) box.append(tags);
+  box.append(p);
+  return box;
+}
 
 /* ---------- render loop (on demand) ---------- */
 let needs = true;
