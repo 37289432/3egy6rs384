@@ -731,9 +731,15 @@ const SKIN_ZONES = [
   { re: /^(Labial commissure|Tubercle of upper lip)\./, col: 0xb2675e, w: 0.85, d0: 0.25, d1: 0.75, rough: 0.7 }
 ];
 const AREOLA = { col: 0x9f6a58, w: 0.75, d0: 1.15, d1: 1.75, rough: 0.95 };
+// where superficial veins show through (inner forearm, wrist, back of hand, elbow pit, inner arm, side of neck, temple)
+const VEIN_RE = /^(Anterior region of forearm|Anterior region of wrist|Dorsum of hand|Cubital fossa|Anterior region of elbow|Medial bicipital groove|Anterior region of arm|Medial border of forearm|Lateral region of neck|Sternocleidomastoid region|Temporal region|Dorsum of foot)\./;
+// oilier skin with larger pores (forehead, nose, around the nose, chin)
+const OIL_RE = /^(Frontal region|Nasal region|External nose|Nasolabial sulcus|Mental region|Philtrum|Infra-orbital region)\./;
 
 function skinZoneMask(name) {
   let m = 0;
+  if (VEIN_RE.test(name)) m |= 1 << 28;
+  if (OIL_RE.test(name)) m |= 1 << 29;
   SKIN_ZONES.forEach((z, i) => { if (z.re.test(name)) m |= 1 << i; });
   if (/^Mammary region\./.test(name)) m |= 1 << 30;
   return m;
@@ -804,33 +810,108 @@ function skinLookAttributes(P0, mask, t, I0) {
       if (d < AREOLA.d1) blend(v, ac, AREOLA.w * smoothFall(d, AREOLA.d0, AREOLA.d1), AREOLA.rough);
     }
   });
+  // extra look per vertex: cavity (creases: armpit, between fingers, navel, ear folds, lips), veins, oiliness
+  const X = new Float32Array(nv * 3);
+  {
+    // outer-surface normals and neighbours (compact arrays: each triangle lists its two other corners per corner)
+    const N = new Float32Array(nv * 3), deg = new Uint32Array(nv + 1);
+    const out = t.outerBase;
+    for (let k = 0; k < I0.length; k += 3) { if (out && !out[k / 3]) continue; deg[I0[k]] += 2; deg[I0[k + 1]] += 2; deg[I0[k + 2]] += 2; }
+    const start = new Uint32Array(nv + 1); for (let v = 0; v < nv; v++) start[v + 1] = start[v] + deg[v];
+    const adj = new Uint32Array(start[nv]), fill = start.slice(0, nv);
+    for (let k = 0; k < I0.length; k += 3) {
+      if (out && !out[k / 3]) continue;
+      const a = I0[k], b = I0[k + 1], c = I0[k + 2];
+      const ux = P0[b * 3] - P0[a * 3], uy = P0[b * 3 + 1] - P0[a * 3 + 1], uz = P0[b * 3 + 2] - P0[a * 3 + 2];
+      const vx = P0[c * 3] - P0[a * 3], vy = P0[c * 3 + 1] - P0[a * 3 + 1], vz = P0[c * 3 + 2] - P0[a * 3 + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      N[a * 3] += nx; N[a * 3 + 1] += ny; N[a * 3 + 2] += nz; N[b * 3] += nx; N[b * 3 + 1] += ny; N[b * 3 + 2] += nz; N[c * 3] += nx; N[c * 3 + 1] += ny; N[c * 3 + 2] += nz;
+      adj[fill[a]++] = b; adj[fill[a]++] = c; adj[fill[b]++] = a; adj[fill[b]++] = c; adj[fill[c]++] = a; adj[fill[c]++] = b;
+    }
+    const smooth = (src, stride, comp, iters) => {
+      let cur = src;
+      for (let it = 0; it < iters; it++) {
+        const nx = cur.slice();
+        for (let v = 0; v < nv; v++) {
+          const s0 = start[v], s1 = start[v + 1]; if (s1 === s0) continue;
+          let s = cur[v * stride + comp] * 2; for (let j = s0; j < s1; j++) s += cur[adj[j] * stride + comp];
+          nx[v * stride + comp] = s / (s1 - s0 + 2);
+        }
+        cur = nx;
+      }
+      return cur;
+    };
+    // concavity: how far the neighbours sit out along the normal, relative to edge length; spread over a few rings
+    let cav = new Float32Array(nv);
+    for (let v = 0; v < nv; v++) {
+      const l = Math.hypot(N[v * 3], N[v * 3 + 1], N[v * 3 + 2]) || 1; let s = 0, e = 0;
+      const s0 = start[v], s1 = start[v + 1]; if (s1 === s0) continue;
+      for (let j = s0; j < s1; j++) {
+        const q = adj[j], dx = P0[q * 3] - P0[v * 3], dy = P0[q * 3 + 1] - P0[v * 3 + 1], dz = P0[q * 3 + 2] - P0[v * 3 + 2];
+        s += (dx * N[v * 3] + dy * N[v * 3 + 1] + dz * N[v * 3 + 2]) / l; e += Math.sqrt(dx * dx + dy * dy + dz * dz);
+      }
+      cav[v] = s / (e + 1e-4);
+    }
+    cav = smooth(cav, 1, 0, 6);
+    for (let v = 0; v < nv; v++) {
+      X[v * 3] = Math.min(1, Math.max(0, cav[v] * 2.2));
+      X[v * 3 + 1] = (mask[v] & (1 << 28)) ? 1 : 0;
+      X[v * 3 + 2] = (mask[v] & (1 << 29)) ? 1 : 0;
+    }
+    // soften the vein / oil zone edges a little
+    let Xs = smooth(X, 3, 1, 3); Xs = smooth(Xs, 3, 2, 3); X.set(Xs);
+  }
   // carry to tessellated vertices (new vertices are edge midpoints of their parents)
-  const n = t.P.length / 3, Ct = new Float32Array(n * 3), Rt = new Float32Array(n);
-  Ct.set(C); Rt.set(R);
+  const n = t.P.length / 3, Ct = new Float32Array(n * 3), Rt = new Float32Array(n), Xt = new Float32Array(n * 3);
+  Ct.set(C); Rt.set(R); Xt.set(X);
   for (let v = nv; v < n; v++) {
     const a = t.par[(v - nv) * 2], b = t.par[(v - nv) * 2 + 1];
-    for (let i = 0; i < 3; i++) Ct[v * 3 + i] = (Ct[a * 3 + i] + Ct[b * 3 + i]) / 2;
+    for (let i = 0; i < 3; i++) { Ct[v * 3 + i] = (Ct[a * 3 + i] + Ct[b * 3 + i]) / 2; Xt[v * 3 + i] = (Xt[a * 3 + i] + Xt[b * 3 + i]) / 2; }
     Rt[v] = (Rt[a] + Rt[b]) / 2;
   }
-  return { color: Ct, rough: Rt };
+  return { color: Ct, rough: Rt, extra: Xt };
 }
 
 const SKIN_GLSL_NOISE = `
 varying vec3 vSkinPos;
 varying float vSkinRough;
+varying vec3 vSkinX;
 float skHash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
 float skNoise(vec3 x) {
   vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(mix(skHash(i), skHash(i + vec3(1,0,0)), f.x), mix(skHash(i + vec3(0,1,0)), skHash(i + vec3(1,1,0)), f.x), f.y),
              mix(mix(skHash(i + vec3(0,0,1)), skHash(i + vec3(1,0,1)), f.x), mix(skHash(i + vec3(0,1,1)), skHash(i + vec3(1,1,1)), f.x), f.y), f.z);
 }
+// distance to the nearest random point on a cell grid (pores, moles)
+float skCell(vec3 x, out float id) {
+  vec3 i = floor(x), f = fract(x); float d = 9.0; id = 0.0;
+  for (int a = -1; a <= 1; a++) for (int b = -1; b <= 1; b++) for (int c = -1; c <= 1; c++) {
+    vec3 g = vec3(float(a), float(b), float(c)), h = vec3(skHash(i + g), skHash(i + g + 31.7), skHash(i + g + 57.3));
+    float q = length(g + h - f); if (q < d) { d = q; id = skHash(i + g + 11.1); }
+  }
+  return d;
+}
+// fine criss-cross skin lines (the rhombic pattern of real skin)
+float skLines(vec3 p) {
+  float a = skNoise(vec3(p.x * 1.0 + p.y * 1.0, p.z * 9.0, p.y * 9.0 - p.x * 9.0));
+  float b = skNoise(vec3(p.x * 9.0 + p.y * 9.0, p.z * 1.0 + 4.1, p.y * 1.0 - p.x * 1.0));
+  return 1.0 - min(abs(a - 0.5), abs(b - 0.5)) * 2.0;
+}
+vec3 skBump(vec3 normal, float h, float k) {
+  vec3 dpx = dFdx(-vViewPosition), dpy = dFdy(-vViewPosition);
+  float hx = dFdx(h), hy = dFdy(h);
+  vec3 r1 = cross(dpy, normal), r2 = cross(normal, dpx);
+  float det = dot(dpx, r1);
+  vec3 grad = sign(det) * (hx * r1 + hy * r2);
+  return normalize(abs(det) * normal - k * grad);
+}
 `;
 function applySkinShader(mat) {
   mat.vertexColors = true;
   mat.onBeforeCompile = (sh) => {
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float skinRough;\nvarying vec3 vSkinPos;\nvarying float vSkinRough;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvSkinPos = position; vSkinRough = skinRough;');
+      .replace('#include <common>', '#include <common>\nattribute float skinRough;\nattribute vec3 skinX;\nvarying vec3 vSkinPos;\nvarying float vSkinRough;\nvarying vec3 vSkinX;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvSkinPos = position; vSkinRough = skinRough; vSkinX = skinX;');
     // sub-surface look: light wraps further around the body in red than in blue, so the shadow side turns warm instead of grey
     const lp = THREE.ShaderChunk.lights_physical_pars_fragment.replace(
       'reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );',
@@ -844,26 +925,61 @@ function applySkinShader(mat) {
       .replace('#include <color_fragment>', `#include <color_fragment>
         { // broad blotchy tone variation, as real skin is never one flat colour
           float m = skNoise( vSkinPos * 0.16 ) * 0.6 + skNoise( vSkinPos * 0.45 ) * 0.4;
-          diffuseColor.rgb *= mix( vec3( 1.035, 0.985, 0.975 ), vec3( 0.975, 1.0, 1.01 ), m ); }`)
+          diffuseColor.rgb *= mix( vec3( 1.035, 0.985, 0.975 ), vec3( 0.975, 1.0, 1.01 ), m );
+          // small-scale blush and sallow patches (capillaries under thin skin)
+          float b = skNoise( vSkinPos * 1.4 + 9.0 );
+          diffuseColor.rgb *= mix( vec3( 0.99, 1.0, 1.0 ), vec3( 1.02, 0.975, 0.97 ), smoothstep( 0.55, 0.9, b ) );
+          // veins: thin branching lines that run mostly along the limb, blue-green and faint
+          float vm = vSkinX.y;
+          if ( vm > 0.01 ) {
+            vec3 q = vec3( vSkinPos.x * 1.1, vSkinPos.y * 0.22, vSkinPos.z * 1.1 );
+            float r = 1.0 - abs( skNoise( q ) * 2.0 - 1.0 );
+            float vein = smoothstep( 0.78, 0.96, r ) * smoothstep( 0.35, 0.6, skNoise( vSkinPos * 0.35 + 2.0 ) );
+            diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 0.86, 0.92, 1.06 ), vein * vm * 0.9 );
+          }
+          // freckles and a few moles
+          float cid; float cd = skCell( vSkinPos * 1.6, cid );
+          float fw0 = length( fwidth( vSkinPos * 1.6 ) );
+          if ( fw0 < 0.6 ) {
+            float spot = ( 1.0 - smoothstep( 0.05, 0.11, cd ) ) * step( 0.985, cid );
+            diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.62, 0.5, 0.44 ), spot * ( 1.0 - smoothstep( 0.25, 0.6, fw0 ) ) );
+          }
+          // creases: darker and warmer (light reaches less, blood shows more)
+          float cv = vSkinX.x;
+          diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.78, 0.7, 0.68 ), smoothstep( 0.0, 1.0, cv ) * 0.85 ); }`)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-        roughnessFactor = clamp( roughnessFactor * vSkinRough * ( 0.9 + 0.2 * skNoise( vSkinPos * 1.3 ) ), 0.2, 1.0 );`)
+        roughnessFactor = clamp( roughnessFactor * vSkinRough * ( 0.9 + 0.2 * skNoise( vSkinPos * 1.3 ) ) * mix( 1.0, 0.72, vSkinX.z ), 0.2, 1.0 );`)
+      .replace('#include <aomap_fragment>', `#include <aomap_fragment>
+        { float ao = 1.0 - 0.55 * smoothstep( 0.0, 1.0, vSkinX.x );
+          reflectedLight.indirectDiffuse *= ao; reflectedLight.indirectSpecular *= ao; reflectedLight.directSpecular *= mix( 1.0, ao, 0.6 ); }`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        { // fine surface relief, faded out when it gets smaller than a pixel so it never sparkles
-          vec3 sp = vSkinPos * 2.2;
-          float fw = length( fwidth( sp ) );
+        { // surface relief at three scales, each faded out once it gets smaller than a pixel so it never sparkles
+          // 1. soft unevenness
+          vec3 sp = vSkinPos * 2.2; float fw = length( fwidth( sp ) );
           float fade = 1.0 - smoothstep( 0.25, 0.7, fw );
-          if ( fade > 0.0 ) {
-            float h = skNoise( sp ) * 0.65 + skNoise( sp * 2.3 ) * 0.35;
-            vec3 dpx = dFdx( -vViewPosition ), dpy = dFdy( -vViewPosition );
-            float hx = dFdx( h ), hy = dFdy( h );
-            vec3 r1 = cross( dpy, normal ), r2 = cross( normal, dpx );
-            float det = dot( dpx, r1 );
-            vec3 grad = sign( det ) * ( hx * r1 + hy * r2 );
-            normal = normalize( abs( det ) * normal - 0.018 * fade * grad );
+          if ( fade > 0.0 ) normal = skBump( normal, skNoise( sp ) * 0.65 + skNoise( sp * 2.3 ) * 0.35, 0.016 * fade );
+          // 2. skin lines (criss-cross microrelief)
+          vec3 lp = vSkinPos * 3.2; float fl = length( fwidth( lp * 9.0 ) );
+          float fadeL = 1.0 - smoothstep( 0.3, 0.8, fl );
+          if ( fadeL > 0.0 ) normal = skBump( normal, -skLines( lp ) * 0.5, 0.0045 * fadeL );
+          // 3. pores: small pits, larger and denser on the oily T-zone
+          float ps = mix( 8.5, 6.5, vSkinX.z ); vec3 pp = vSkinPos * ps; float fp = length( fwidth( pp ) );
+          float fadeP = 1.0 - smoothstep( 0.25, 0.6, fp );
+          if ( fadeP > 0.0 ) {
+            float pid; float pd = skCell( pp, pid );
+            float pit = 1.0 - smoothstep( 0.08, mix( 0.2, 0.28, vSkinX.z ), pd );
+            normal = skBump( normal, -pit * step( 0.25, pid ), 0.0035 * fadeP );
+          }
+          // veins lift the skin very slightly
+          if ( vSkinX.y > 0.01 ) {
+            vec3 q = vec3( vSkinPos.x * 1.1, vSkinPos.y * 0.22, vSkinPos.z * 1.1 );
+            float r = 1.0 - abs( skNoise( q ) * 2.0 - 1.0 );
+            float vein = smoothstep( 0.78, 0.96, r ) * smoothstep( 0.35, 0.6, skNoise( vSkinPos * 0.35 + 2.0 ) );
+            normal = skBump( normal, vein * vSkinX.y, 0.007 );
           }
         }`);
   };
-  mat.customProgramCacheKey = () => 'skin-look-1';
+  mat.customProgramCacheKey = () => 'skin-look-2';
   mat.needsUpdate = true;
   return mat;
 }
@@ -929,6 +1045,7 @@ function buildSkinUnion() {
     const ga = m.geometry.attributes, nr = ga.position.count;
     if (!ga.color) m.geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nr * 3).fill(1), 3));
     if (!ga.skinRough) m.geometry.setAttribute('skinRough', new THREE.BufferAttribute(new Float32Array(nr).fill(1), 1));
+    if (!ga.skinX) m.geometry.setAttribute('skinX', new THREE.BufferAttribute(new Float32Array(nr * 3), 3));
     if (/^Eyelashes/.test(m.userData.name)) return;
     const zm = skinZoneMask(m.userData.name);
     const a = m.geometry.attributes.position.array, ix = m.geometry.index.array, nb = m.userData.nb * 3, local = new Int32Array(a.length / 3);
@@ -947,9 +1064,11 @@ function buildSkinUnion() {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(t.P, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(outerNormals(t.P, t.I, t.outer), 3));
+  t.outerBase = outer;
   const look = skinLookAttributes(P0, zmask, t, idx);
   g.setAttribute('color', new THREE.BufferAttribute(look.color, 3));
   g.setAttribute('skinRough', new THREE.BufferAttribute(look.rough, 1));
+  g.setAttribute('skinX', new THREE.BufferAttribute(look.extra, 3));
   g.setIndex(new THREE.BufferAttribute(t.P.length / 3 > 65535 ? t.I : new Uint16Array(t.I), 1));
   g.computeBoundingSphere();
   skinUnion = new THREE.Mesh(g, MAT.skin); skinUnion.matrixAutoUpdate = false; skinUnion.userData.nBase = P0.length / 3; skinUnion.userData.par = t.par; skinUnion.userData.outer = t.outer;
