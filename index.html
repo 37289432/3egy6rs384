@@ -2119,7 +2119,7 @@ function poseMatrices(P, t) {
 async function loadPose() {
   if (poseData) return poseData;
   if (!poseLoading) poseLoading = (async () => {
-    const res = await fetch('pose.bin.gz?v=6fd88053c7');   // versioned, so a stored copy of an older file is never reused
+    const res = await fetch('pose.bin.gz?v=6087329ce9');   // versioned, so a stored copy of an older file is never reused
     if (!res.ok) throw new Error('자세 파일을 받지 못했습니다');
     let bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes[0] !== 0x1f) bytes = b64bytes(bytes);
