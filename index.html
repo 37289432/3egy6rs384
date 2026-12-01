@@ -768,9 +768,9 @@ function updateKeyShadow() {
   if (sc.right !== s) { sc.left = -s; sc.right = s; sc.top = s; sc.bottom = -s; sc.near = 1; sc.far = 450; sc.updateProjectionMatrix(); }
   keyShadow.shadow.normalBias = s * 0.0016;
 }
-// the skin is a thin slab stitched from regions; along some region borders hairline gaps let its side walls show. Lit,
-// those walls looked like skin; in shadow they turned into black dotted lines. So the slab is split: the outer surface
-// casts and receives shadows, the inner and side faces are drawn without shadows (and cast none).
+// the skin is a thin slab stitched from regions; along region borders its side walls show as hairlines. Lit like skin
+// (they borrow the outer normal, see outerNormals) they vanish; in shadow they turned into black dotted lines. So the
+// slab is split: the outer surface casts and receives shadows, the inner and side faces are drawn without shadows.
 function splitSkin() {
   const ud = skinUnion.userData; if (ud.inner) return;
   const g = skinUnion.geometry, I = g.index.array, of = ud.outer, out = [], inn = [];
@@ -788,7 +788,7 @@ function splitSkin() {
   skinView.add(inner); ud.inner = inner;
 }
 function enableShadows() {
-  splitSkin();
+  if (skinUnion) splitSkin();
   renderer.shadowMap.enabled = true; renderer.shadowMap.needsUpdate = true;
   [MAT.skin, MAT.skinGhost, MAT.muscle, MAT.tendon, MAT.bone].forEach(m => { if (m) m.needsUpdate = true; });
   [groups.muscle, groups.bone].forEach(gr => gr.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }));
@@ -998,7 +998,12 @@ vec3 skBump(vec3 normal, float h, float k) {
   vec3 r1 = cross(dpy, normal), r2 = cross(normal, dpx);
   float det = dot(dpx, r1);
   vec3 grad = sign(det) * (hx * r1 + hy * r2);
-  return normalize(abs(det) * normal - k * grad);
+  vec3 v = abs(det) * normal - k * grad; float l2 = dot(v, v);
+  // on edge-on or very thin faces det is ~0 and the screen-space gradient can flip the normal (GPUs take derivatives
+  // per 2x2 pixel block, which drew dotted black lines along the skin's region borders): keep the plain normal there
+  if (!(l2 > 1e-24)) return normal;
+  vec3 n2 = v * inversesqrt(l2);
+  return dot(n2, normal) > 0.6 ? n2 : normal;
 }
 `;
 function applySkinShader(mat) {
@@ -1044,7 +1049,7 @@ function applySkinShader(mat) {
           diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.78, 0.7, 0.68 ), smoothstep( 0.0, 1.0, cv ) * 0.85 ); }`)
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
         { // soft velvet rim of fine skin hair and scattering at grazing angles (bounded, never divides)
-          float nv = clamp( dot( normalize( normal ), normalize( vViewPosition ) ), 0.0, 1.0 );
+          float nv = clamp( dot( normal, vViewPosition ) * inversesqrt( max( dot( vViewPosition, vViewPosition ), 1e-12 ) ), 0.0, 1.0 );
           float rimF = pow( 1.0 - nv, 3.0 );
           reflectedLight.indirectDiffuse += rimF * 0.22 * vec3( 1.0, 0.86, 0.78 ) * diffuseColor.rgb;
         }`)
@@ -1080,7 +1085,7 @@ function applySkinShader(mat) {
           }
         }`);
   };
-  mat.customProgramCacheKey = () => 'skin-look-3';
+  mat.customProgramCacheKey = () => 'skin-look-5';
   mat.needsUpdate = true;
   return mat;
 }
@@ -1098,8 +1103,21 @@ function outerNormals(P, I, outer) {
     T[b] += nx; T[b + 1] += ny; T[b + 2] += nz;
     T[c] += nx; T[c + 1] += ny; T[c + 2] += nz;
   }
+  // the slab's side walls (rims) show as hairlines along region borders. Their inner corners would take the inward
+  // normal of the slab's underside and render dark, so they borrow the outer normal of the wall's top edge instead.
+  const has = v => N[v] * N[v] + N[v + 1] * N[v + 1] + N[v + 2] * N[v + 2] > 1e-20;
+  const R = new Float32Array(nv * 3);
+  for (let t = 0, f = 0; t < I.length; t += 3, f++) {
+    if (outer[f]) continue;
+    const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3, ha = has(a), hb = has(b), hc = has(c);
+    if (!(ha || hb || hc)) continue;
+    for (const [v, hv] of [[a, ha], [b, hb], [c, hc]]) if (!hv) for (const [u, hu] of [[a, ha], [b, hb], [c, hc]]) if (hu) {
+      const l = Math.hypot(N[u], N[u + 1], N[u + 2]); R[v] += N[u] / l; R[v + 1] += N[u + 1] / l; R[v + 2] += N[u + 2] / l;
+    }
+  }
   for (let v = 0; v < nv * 3; v += 3) {
     let x = N[v], y = N[v + 1], z = N[v + 2];
+    if (x * x + y * y + z * z < 1e-20) { x = R[v]; y = R[v + 1]; z = R[v + 2]; }
     if (x * x + y * y + z * z < 1e-20) { x = A[v]; y = A[v + 1]; z = A[v + 2]; }
     const l = Math.hypot(x, y, z) || 1; N[v] = x / l; N[v + 1] = y / l; N[v + 2] = z / l;
   }
@@ -1147,6 +1165,119 @@ function phongTessellate(P, N, I, outer, alpha) {
   }
   return { P: pos.slice(0, cnt * 3), I: out, outer: oFlags, par: par.subarray(0, (cnt - nv) * 2) };
 }
+function fixTJunctions(P, idx, outer, eps) {
+  // Region borders were welded only where vertices coincide. Where one region's border vertex sits in the middle of the
+  // neighbour's border edge (a T-junction), or two border vertices nearly coincide, the outer surface has hairline
+  // cracks that real GPUs rasterise as dotted lines. Re-index the outer faces so both sides share the same vertices.
+  // Vertex count and positions stay unchanged (pose weights are per vertex), only the triangles change.
+  const nv = P.length / 3, nf = idx.length / 3, key = (p, q) => p < q ? p * nv + q : q * nv + p;
+  const cnt = new Map();
+  for (let f = 0; f < nf; f++) if (outer[f]) for (let j = 0; j < 3; j++) { const k = key(idx[f * 3 + j], idx[f * 3 + (j + 1) % 3]); cnt.set(k, (cnt.get(k) || 0) + 1); }
+  const isB = new Uint8Array(nv), bEdges = [];
+  for (let f = 0; f < nf; f++) if (outer[f]) for (let j = 0; j < 3; j++) {
+    const a = idx[f * 3 + j], b = idx[f * 3 + (j + 1) % 3];
+    if (cnt.get(key(a, b)) === 1) { isB[a] = isB[b] = 1; bEdges.push(f, j); }
+  }
+  const C = 0.5, grid = new Map(), ck = (x, y, z) => ((x + 512) * 1024 + (y + 512)) * 1024 + (z + 512);
+  const bv = []; for (let v = 0; v < nv; v++) if (isB[v]) bv.push(v);
+  for (const v of bv) { const k = ck(Math.floor(P[v * 3] / C), Math.floor(P[v * 3 + 1] / C), Math.floor(P[v * 3 + 2] / C)); let l = grid.get(k); if (!l) grid.set(k, l = []); l.push(v); }
+  // 1. near-coincident border vertices -> one representative
+  const rep = new Int32Array(nv); for (let v = 0; v < nv; v++) rep[v] = v;
+  const find = v => { while (rep[v] !== v) v = rep[v] = rep[rep[v]]; return v; };
+  let merged = 0;
+  for (const v of bv) {
+    const x = Math.floor(P[v * 3] / C), y = Math.floor(P[v * 3 + 1] / C), z = Math.floor(P[v * 3 + 2] / C);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const l = grid.get(ck(x + dx, y + dy, z + dz)); if (!l) continue;
+      for (const u of l) if (u > v) {
+        const ex = P[u * 3] - P[v * 3], ey = P[u * 3 + 1] - P[v * 3 + 1], ez = P[u * 3 + 2] - P[v * 3 + 2];
+        if (ex * ex + ey * ey + ez * ez < eps * eps) { const ru = find(u), rv = find(v); if (ru !== rv) { rep[Math.max(ru, rv)] = Math.min(ru, rv); merged++; } }
+      }
+    }
+  }
+  const out = idx.slice(), outF = outer.slice();
+  for (let f = 0; f < nf; f++) if (outer[f]) for (let j = 0; j < 3; j++) out[f * 3 + j] = find(idx[f * 3 + j]);
+  // 2. border vertices lying on a border edge -> split that edge
+  const ins = new Map(); let split = 0;
+  for (let e = 0; e < bEdges.length; e += 2) {
+    const f = bEdges[e], j = bEdges[e + 1], a = out[f * 3 + j], b = out[f * 3 + (j + 1) % 3];
+    if (a === b) continue;
+    const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2], ux = P[b * 3] - ax, uy = P[b * 3 + 1] - ay, uz = P[b * 3 + 2] - az;
+    const L2 = ux * ux + uy * uy + uz * uz, L = Math.sqrt(L2); if (L < 1e-6) continue;
+    const x0 = Math.floor((Math.min(ax, ax + ux) - eps) / C), x1 = Math.floor((Math.max(ax, ax + ux) + eps) / C);
+    const y0 = Math.floor((Math.min(ay, ay + uy) - eps) / C), y1 = Math.floor((Math.max(ay, ay + uy) + eps) / C);
+    const z0 = Math.floor((Math.min(az, az + uz) - eps) / C), z1 = Math.floor((Math.max(az, az + uz) + eps) / C);
+    const hits = [];
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
+      const l = grid.get(ck(x, y, z)); if (!l) continue;
+      for (const v0 of l) {
+        const v = find(v0); if (v !== v0 || v === a || v === b) continue;
+        const px = P[v * 3] - ax, py = P[v * 3 + 1] - ay, pz = P[v * 3 + 2] - az, t = (px * ux + py * uy + pz * uz) / L2;
+        if (t * L < eps || (1 - t) * L < eps) continue;
+        const qx = px - t * ux, qy = py - t * uy, qz = pz - t * uz;
+        if (qx * qx + qy * qy + qz * qz < eps * eps) hits.push([t, v]);
+      }
+    }
+    if (hits.length) { hits.sort((p, q) => p[0] - q[0]); ins.set(f * 3 + j, hits.map(h => h[1])); split += hits.length; }
+  }
+  const newI = [], newO = [];
+  for (let f = 0; f < nf; f++) {
+    const a = out[f * 3], b = out[f * 3 + 1], c = out[f * 3 + 2];
+    if (!outer[f] || !(ins.has(f * 3) || ins.has(f * 3 + 1) || ins.has(f * 3 + 2))) {
+      if (outer[f] && (a === b || b === c || c === a)) continue;   // collapsed by a merge
+      newI.push(a, b, c); newO.push(outF[f]); continue;
+    }
+    // polygon a..b..c with the inserted vertices, ear-clipped in the triangle's own plane
+    const poly = [a, ...(ins.get(f * 3) || []), b, ...(ins.get(f * 3 + 1) || []), c, ...(ins.get(f * 3 + 2) || [])];
+    const ux = P[b * 3] - P[a * 3], uy = P[b * 3 + 1] - P[a * 3 + 1], uz = P[b * 3 + 2] - P[a * 3 + 2];
+    const wx = P[c * 3] - P[a * 3], wy = P[c * 3 + 1] - P[a * 3 + 1], wz = P[c * 3 + 2] - P[a * 3 + 2];
+    const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+    const area = (p, q, r) => {
+      const ex = P[q * 3] - P[p * 3], ey = P[q * 3 + 1] - P[p * 3 + 1], ez = P[q * 3 + 2] - P[p * 3 + 2];
+      const gx = P[r * 3] - P[p * 3], gy = P[r * 3 + 1] - P[p * 3 + 1], gz = P[r * 3 + 2] - P[p * 3 + 2];
+      return (ey * gz - ez * gy) * nx + (ez * gx - ex * gz) * ny + (ex * gy - ey * gx) * nz;
+    };
+    const ring = poly.slice(); let guard = 0;
+    while (ring.length > 3 && guard++ < 200) {
+      let best = -1, bestA = -Infinity;
+      for (let i = 0; i < ring.length; i++) {
+        const p = ring[(i + ring.length - 1) % ring.length], q = ring[i], r = ring[(i + 1) % ring.length], A = area(p, q, r);
+        if (A > bestA) { bestA = A; best = i; }
+      }
+      const p = ring[(best + ring.length - 1) % ring.length], q = ring[best], r = ring[(best + 1) % ring.length];
+      newI.push(p, q, r); newO.push(1); ring.splice(best, 1);
+    }
+    newI.push(ring[0], ring[1], ring[2]); newO.push(1);
+  }
+  window.__tj = { border: bEdges.length / 2, merged, split, faces: [nf, newO.length] };
+  return { idx: newI, outer: newO };
+}
+function dropRims(P, idx, outer) {
+  // the slab's side walls run along every region border, a hair under the neighbouring outer surface. They only ever
+  // showed as hairlines (black dotted ones on real GPUs), so they are left out. Faces of the inner layer that are real
+  // visible skin (the back of the ear, ...) face along or against the outer surface and stay.
+  const nv = P.length / 3, nf = idx.length / 3, N = new Float32Array(nv * 3), fn = f => {
+    const a = idx[f * 3] * 3, b = idx[f * 3 + 1] * 3, c = idx[f * 3 + 2] * 3;
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], wx = P[c] - P[a], wy = P[c + 1] - P[a + 1], wz = P[c + 2] - P[a + 2];
+    return [uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx];
+  };
+  for (let f = 0; f < nf; f++) if (outer[f]) { const n = fn(f); for (let j = 0; j < 3; j++) { const v = idx[f * 3 + j] * 3; N[v] += n[0]; N[v + 1] += n[1]; N[v + 2] += n[2]; } }
+  const I2 = [], O2 = []; let dropped = 0;
+  for (let f = 0; f < nf; f++) {
+    if (!outer[f]) {
+      let sx = 0, sy = 0, sz = 0;
+      for (let j = 0; j < 3; j++) { const v = idx[f * 3 + j] * 3, l = Math.hypot(N[v], N[v + 1], N[v + 2]); if (l > 0) { sx += N[v] / l; sy += N[v + 1] / l; sz += N[v + 2] / l; } }
+      const ls = Math.hypot(sx, sy, sz);
+      if (ls > 0) {
+        const n = fn(f), ln = Math.hypot(n[0], n[1], n[2]);
+        if (ln === 0 || Math.abs((n[0] * sx + n[1] * sy + n[2] * sz) / (ln * ls)) < 0.7) { dropped++; continue; }
+      }
+    }
+    I2.push(idx[f * 3], idx[f * 3 + 1], idx[f * 3 + 2]); O2.push(outer[f]);
+  }
+  window.__rims = dropped;
+  return { idx: I2, outer: O2 };
+}
 function buildSkinUnion() {
   // Each skin region is a thin closed slab (outer face, inner face, rim). Weld every slab into one closed surface,
   // shade it with outer-face normals only, and in see-through mode draw just the nearest skin layer (depth pre-pass),
@@ -1171,6 +1302,8 @@ function buildSkinUnion() {
     for (let k = 0; k < ix.length; k += 3) { idx.push(local[ix[k]], local[ix[k + 1]], local[ix[k + 2]]); outer.push(k < nb ? 1 : 0); }
   });
   const P0 = new Float32Array(pos);
+  { const r = fixTJunctions(P0, idx, outer, 0.03); idx.length = r.idx.length; for (let i = 0; i < r.idx.length; i++) idx[i] = r.idx[i]; outer.length = r.outer.length; for (let i = 0; i < r.outer.length; i++) outer[i] = r.outer[i]; }
+  { const r = dropRims(P0, idx, outer); idx.length = r.idx.length; for (let i = 0; i < r.idx.length; i++) idx[i] = r.idx[i]; outer.length = r.outer.length; for (let i = 0; i < r.outer.length; i++) outer[i] = r.outer[i]; }
   const t = phongTessellate(P0, outerNormals(P0, idx, outer), idx, outer, 0.75);
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(t.P, 3));
@@ -2595,7 +2728,7 @@ new MutationObserver(applyTheme).observe(document.documentElement, { attributes:
   try {
     const buf = await fetchBin('anatomy.bin.gz');
     parse(buf);
-    buildSkinUnion();
+    buildSkinUnion(); if (typeof splitSkin === 'function') splitSkin();
     let start = 'skin';
     try { start = localStorage.getItem('atlas-mode') || 'skin'; } catch (e) {}
     setMode(['skin', 'overlay', 'muscle', 'bone'].includes(start) ? start : 'skin');
