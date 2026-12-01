@@ -768,13 +768,34 @@ function updateKeyShadow() {
   if (sc.right !== s) { sc.left = -s; sc.right = s; sc.top = s; sc.bottom = -s; sc.near = 1; sc.far = 450; sc.updateProjectionMatrix(); }
   keyShadow.shadow.normalBias = s * 0.0016;
 }
+// the skin is a thin slab stitched from regions; along some region borders hairline gaps let its side walls show. Lit,
+// those walls looked like skin; in shadow they turned into black dotted lines. So the slab is split: the outer surface
+// casts and receives shadows, the inner and side faces are drawn without shadows (and cast none).
+function splitSkin() {
+  const ud = skinUnion.userData; if (ud.inner) return;
+  const g = skinUnion.geometry, I = g.index.array, of = ud.outer, out = [], inn = [];
+  for (let f = 0; f < of.length; f++) (of[f] ? out : inn).push(I[f * 3], I[f * 3 + 1], I[f * 3 + 2]);
+  const mk = arr => {
+    const h = new THREE.BufferGeometry();
+    for (const k in g.attributes) h.setAttribute(k, g.attributes[k]);
+    h.setIndex(new THREE.BufferAttribute(I instanceof Uint16Array ? new Uint16Array(arr) : new Uint32Array(arr), 1));
+    h.boundingSphere = g.boundingSphere; return h;
+  };
+  ud.fullGeo = g; ud.outerGeo = mk(out); ud.innerGeo = mk(inn);
+  skinUnion.geometry = ud.outerGeo;
+  const inner = new THREE.Mesh(ud.innerGeo, MAT.skin); inner.matrixAutoUpdate = false; inner.frustumCulled = skinUnion.frustumCulled;
+  inner.castShadow = false; inner.receiveShadow = false; inner.name = 'skinInner';
+  skinView.add(inner); ud.inner = inner;
+}
 function enableShadows() {
+  splitSkin();
   renderer.shadowMap.enabled = true; renderer.shadowMap.needsUpdate = true;
   [MAT.skin, MAT.skinGhost, MAT.muscle, MAT.tendon, MAT.bone].forEach(m => { if (m) m.needsUpdate = true; });
   [groups.muscle, groups.bone].forEach(gr => gr.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } }));
   if (skinUnion) { skinUnion.castShadow = true; skinUnion.receiveShadow = true; }
   skinMeshes.forEach(m => { if (/^Eyelashes/.test(m.userData.name)) m.castShadow = true; });
 }
+window.__real = { renderer, MAT, keyShadow, su: () => skinUnion };
 
 function applyTheme() {
   const c = tokenColor('--canvas');
@@ -1086,6 +1107,15 @@ function phongTessellate(P, N, I, outer, alpha) {
   const par = new Int32Array(maxE * 2), head = new Int32Array(nv).fill(-1), next = new Int32Array(maxE), other = new Int32Array(maxE);
   const out = new Uint32Array(nt * 12), oFlags = new Uint8Array(nt * 4);
   let cnt = nv;
+  // edges with only one outer face lie on an open border between skin regions (often a T-junction where the two
+  // regions' vertices do not line up). Bulging those midpoints opens hairline gaps, so they stay straight.
+  const oc = new Map();
+  for (let t = 0, f = 0; f < nt; t += 3, f++) {
+    if (!outer[f]) continue;
+    for (const [p, q] of [[I[t], I[t + 1]], [I[t + 1], I[t + 2]], [I[t + 2], I[t]]]) {
+      const k = p < q ? p * nv + q : q * nv + p; oc.set(k, (oc.get(k) || 0) + 1);
+    }
+  }
   function edge(a, b) {
     if (a > b) { const t = a; a = b; b = t; }
     for (let e = head[a]; e >= 0; e = next[e]) if (other[e] === b) return nv + e;
@@ -1094,7 +1124,8 @@ function phongTessellate(P, N, I, outer, alpha) {
     const mx = (P[a3] + P[b3]) / 2, my = (P[a3 + 1] + P[b3 + 1]) / 2, mz = (P[a3 + 2] + P[b3 + 2]) / 2;
     const da = (mx - P[a3]) * N[a3] + (my - P[a3 + 1]) * N[a3 + 1] + (mz - P[a3 + 2]) * N[a3 + 2];
     const db = (mx - P[b3]) * N[b3] + (my - P[b3 + 1]) * N[b3 + 1] + (mz - P[b3 + 2]) * N[b3 + 2];
-    const o = cnt * 3, k = 1 - alpha, h = alpha / 2;
+    const al = oc.get(a * nv + b) === 1 ? 0 : alpha;
+    const o = cnt * 3, k = 1 - al, h = al / 2;
     pos[o] = k * mx + h * (2 * mx - da * N[a3] - db * N[b3]);
     pos[o + 1] = k * my + h * (2 * my - da * N[a3 + 1] - db * N[b3 + 1]);
     pos[o + 2] = k * mz + h * (2 * mz - da * N[a3 + 2] - db * N[b3 + 2]);
@@ -1980,7 +2011,7 @@ async function loadPose() {
     }
     // the welded, tessellated skin takes its weights from the regions it was built from
     if (skinUnion) {
-      const g = skinUnion.geometry, nAll = g.attributes.position.count, ud = skinUnion.userData;
+      const ud = skinUnion.userData, g = ud.fullGeo || skinUnion.geometry, nAll = g.attributes.position.count;
       const w = [0, 1, 2, 3, 4, 5, 6].map(() => new Uint8Array(nAll));
       skinMeshes.forEach(m => {
         const loc = m.userData.uIdx, rw = regionW.get(m); if (!loc || !rw) return;
@@ -1993,11 +2024,14 @@ async function loadPose() {
       // the visible skin draws only the outer faces: the slab's inner faces would show through where a pose stretches the skin
       const I = g.index.array, of = ud.outer, keep = [], isOut = new Uint8Array(nAll);
       for (let f = 0; f < of.length; f++) if (of[f]) { const a = I[f * 3], b = I[f * 3 + 1], c = I[f * 3 + 2]; keep.push(a, b, c); isOut[a] = isOut[b] = isOut[c] = 1; }
-      const gO = new THREE.BufferGeometry();
-      for (const k in g.attributes) gO.setAttribute(k, g.attributes[k]);
-      gO.setIndex(new THREE.BufferAttribute(I instanceof Uint16Array ? new Uint16Array(keep) : new Uint32Array(keep), 1));
-      gO.boundingSphere = g.boundingSphere;
-      ud.fullGeo = g; ud.outerGeo = gO;
+      let gO = ud.outerGeo;
+      if (!gO) {
+        gO = new THREE.BufferGeometry();
+        for (const k in g.attributes) gO.setAttribute(k, g.attributes[k]);
+        gO.setIndex(new THREE.BufferAttribute(I instanceof Uint16Array ? new Uint16Array(keep) : new Uint32Array(keep), 1));
+        gO.boundingSphere = g.boundingSphere;
+        ud.fullGeo = g; ud.outerGeo = gO;
+      }
       const e = add(g, w.map(a => a.some(x => x) ? a : null), () => skinView.visible);
       if (e) { e.union = true; e.isOut = isOut; e.outIdx = gO.index.array; }
       skinUnion.frustumCulled = skinDepth.frustumCulled = false;
@@ -2130,7 +2164,8 @@ function finishPose() {
   for (const e of poseData) if (e.cache[poseKey] && e.cache[poseKey].all.length) { e.geo.computeBoundingSphere(); e.geo.boundingBox = null; }
   const ud = skinUnion && skinUnion.userData, eu = poseData.find(x => x.union);
   if (eu) {
-    skinUnion.geometry = ud.fullGeo; ud.outerGeo.boundingSphere = eu.geo.boundingSphere;
+    if (ud.inner) { ud.inner.visible = true; ud.outerGeo.boundingSphere = ud.innerGeo.boundingSphere = eu.geo.boundingSphere; }
+    else { skinUnion.geometry = ud.fullGeo; ud.outerGeo.boundingSphere = eu.geo.boundingSphere; }
     if (poseT) {
       stretchNormals(eu, eu.cache[poseKey]); settleMarkers(eu);
       // the point that asked for the pose faces the camera that comes to it, so its disc is not seen edge-on
@@ -2145,7 +2180,7 @@ function finishPose() {
 function poseCatchUp() { if (poseData && poseKey && poseData.some(e => e.stale && e.live())) finishPose(); }
 function animatePose(key, to) {
   const ud = skinUnion && skinUnion.userData;
-  if (ud && ud.outerGeo) skinUnion.geometry = ud.outerGeo;
+  if (ud && ud.outerGeo) { skinUnion.geometry = ud.outerGeo; if (ud.inner) ud.inner.visible = false; }
   const from = poseT, t0 = performance.now(), dur = matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 650 * Math.abs(to - from) + 1;
   return new Promise(done => {
     const step = now => {
