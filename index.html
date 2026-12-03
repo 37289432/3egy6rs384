@@ -172,6 +172,13 @@ body {
 .card dd { margin: 0; font-size: 13.5px; line-height: 1.55; }
 .card dd.model { color: var(--muted); font-size: 12.5px; }
 .card dd.needle { border-left: 3px solid var(--accent); padding-left: 8px; }
+.card .nd-card { display: grid; gap: 6px; margin-top: 6px; padding-left: 11px; }
+.card .nd-card .nd-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.card .nd-card .nd-key { display: inline-block; width: 18px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.card .nd-side {
+  justify-self: start; font: 600 12.5px/1 var(--font-ui); color: var(--fg); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 7px 10px; cursor: pointer;
+}
 .glabel {
   position: absolute; left: 0; top: 0; white-space: nowrap; font: 600 11px/1 var(--font-ui); color: var(--fg);
   background: var(--surface); border: 1px solid var(--line); padding: 3px 6px; border-radius: 999px; opacity: .95;
@@ -1690,7 +1697,11 @@ function selectPoint(m, fly) {
   const add = (k, v, cls) => { if (!v) return; const w = el('div'); w.append(el('dt', null, k), el('dd', cls || null, v)); dl.append(w); };
   add('부위 (강의자료)', pt.loc);
   add('근육 (강의자료)', pt.muscle);
-  add(pt.mer === 'EX' ? '자침·뜸 (강의자료)' : '자침법 (강의자료)', pt.needle, 'needle');
+  if (pt.needle) {
+    const w = el('div'); w.append(el('dt', null, pt.mer === 'EX' ? '자침·뜸 (강의자료)' : '자침법 (강의자료)'), el('dd', 'needle', pt.needle));
+    const nx = needleCardRow(m); if (nx) w.append(nx);
+    dl.append(w);
+  }
   add('주치 (강의자료)', pt.indic);
   add('취혈법', pt.how);
   const um = underMuscle(m);
@@ -1887,6 +1898,7 @@ function fmtCun(v) { return (Math.round(v * 10) / 10).toString(); }
 function clearGuide() { guideGroup.clear(); guideLabels = []; }
 function showGuide(m) {
   clearGuide();
+  drawNeedleArrows(m);
   const g = m.pt.guide; if (!g) return;
   const sx = m.side === '왼쪽' ? -1 : 1;
   const gw = m.pt.pw || {};
@@ -2644,31 +2656,54 @@ function needleDirNote(pt) {
   if (arr.some(a => a.spec && a.spec[4])) s += ' · 방향은 강의자료에 없어 일반 교재 기준';
   return s + ' · 화살표 길이 = 최대 깊이, 눈금 = 최소 깊이';
 }
-function showNeedleArrow(m) {
-  const arr = needleArrows(m.pt); if (!arr.length) return;
-  const p = m.pos, n = m.n.clone().normalize(), lat = new THREE.Vector3(p.x < 0 ? -1 : 1, 0, 0);
+function needleCardRow(m) {
+  // the card's legend for the arrows drawn at the point, and a button that turns the view to see their depth and angle
+  const note = needleDirNote(m.pt); if (!note) return null;
+  const box = el('div', 'nd-card'), tags = el('div', 'nd-tags');
+  NEEDLE_KINDS.map(([re, k]) => [m.pt.needle.search(re), k]).filter(([i]) => i >= 0).sort((a, b) => a[0] - b[0])
+    .forEach(([, k]) => tags.append(el('span', 'nd-tag', k)));
+  if (tags.childNodes.length) box.append(tags);
+  const p = el('p', 'nd-note'), key = el('span', 'nd-key'); key.style.background = '#f2a900';
+  p.append(key, document.createTextNode(note)); box.append(p);
+  const b = el('button', 'nd-side', '화살표 옆에서 보기'); b.type = 'button';
+  b.addEventListener('click', () => { if (selPt === m) showNeedleArrow(m); });
+  box.append(b);
+  return box;
+}
+function drawNeedleArrows(m) {
+  // arrows at the point: worked out on the body at rest, then turned with the skin around the point when a pose is on
+  for (const o of guideGroup.children.filter(c => c.userData.needle)) guideGroup.remove(o);
+  const arr = needleArrows(m.pt); if (!arr.length) return null;
+  const posed = !!(poseKey && poseT && m.p0 && m.pt.pw);
+  const p = (posed ? m.p0 : m.pos).clone(), n = (posed ? m.n0 : m.n).clone().normalize(), lat = new THREE.Vector3(p.x < 0 ? -1 : 1, 0, 0);
   const sh = new THREE.Vector3(...PIV.shoulder); if (p.x > 0) sh.x = -sh.x;
   const basis = { up: new THREE.Vector3(0, 1, 0), down: new THREE.Vector3(0, -1, 0), front: new THREE.Vector3(0, 0, 1), back: new THREE.Vector3(0, 0, -1),
     lat, med: lat.clone().negate(), prox: sh.clone().sub(p).normalize(), dist: p.clone().sub(sh).normalize() };
   let mainDir = null;
   arr.forEach((a, idx) => {
     let dir;
-    if (!a.spec) dir = n.clone().negate();                 // 직자: straight in, perpendicular to the skin
-    else if (a.spec[2] && a.spec[2].to) {                    // toward another point
-      const t = INST.find(i => i.pt.code === a.spec[2].to && (i.side === m.side || i.side === '정중')); if (!t) return;
-      dir = t.pos.clone().sub(p).normalize();
-    } else {
-      const t = [].concat(a.spec[2]).reduce((v, k) => v.add(basis[k]), new THREE.Vector3());
-      t.addScaledVector(n, -t.dot(n)); if (t.lengthSq() < 1e-6) return; t.normalize();
-      const ang = THREE.MathUtils.degToRad(a.spec[1]);
-      dir = t.multiplyScalar(Math.cos(ang)).addScaledVector(n, -Math.sin(ang)).normalize();
+    if (!a.spec) dir = posed ? m.n.clone().normalize().negate() : n.clone().negate();   // 직자: straight in, perpendicular to the skin as shown
+    else {
+      if (a.spec[2] && a.spec[2].to) {                       // toward another point
+        const t = INST.find(i => i.pt.code === a.spec[2].to && (i.side === m.side || i.side === '정중')); if (!t) return;
+        dir = (posed && t.p0 ? t.p0 : t.pos).clone().sub(p).normalize();
+      } else {
+        const t = [].concat(a.spec[2]).reduce((v, k) => v.add(basis[k]), new THREE.Vector3());
+        t.addScaledVector(n, -t.dot(n)); if (t.lengthSq() < 1e-6) return; t.normalize();
+        const ang = THREE.MathUtils.degToRad(a.spec[1]);
+        dir = t.multiplyScalar(Math.cos(ang)).addScaledVector(n, -Math.sin(ang)).normalize();
+      }
+      if (posed) {                                           // the same turn the marker got
+        const s0 = p.clone(), e0 = p.clone().add(dir); posedPoint(s0, null, m.pt.pw.p); posedPoint(e0, null, m.pt.pw.p);
+        dir = e0.sub(s0).normalize();
+      }
     }
     if (idx === 0) mainDir = dir.clone();
     const L = a.d ? Math.max(0.2, a.d[1] * CUN_CM) : 1.2, Llo = a.d && a.d[0] < a.d[1] ? a.d[0] * CUN_CM : 0;
     const main = idx === 0, col = main ? 0xf2a900 : 0x4aa3df;
     const mat = new THREE.MeshBasicMaterial({ color: col, depthTest: false, transparent: true, opacity: main ? 0.95 : 0.8 });
     const head = Math.min(0.5, L * 0.38), r = main ? 0.075 : 0.055;
-    const g = new THREE.Group();
+    const g = new THREE.Group(); g.userData.needle = true;
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(r, r, L - head, 8), mat); shaft.position.y = (L - head) / 2;
     const cone = new THREE.Mesh(new THREE.ConeGeometry(head * 0.42, head, 12), mat); cone.position.y = L - head / 2;
     g.add(shaft, cone);
@@ -2677,22 +2712,26 @@ function showNeedleArrow(m) {
     }
     // starts at the skin and runs the way and as far as the needle goes (drawn over the body, so it shows through)
     g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-    g.position.copy(p);
+    g.position.copy(m.pos);
     g.traverse(o => { o.renderOrder = 10; });
     guideGroup.add(g);
   });
+  requestRender();
+  return mainDir ? { dir: mainDir, L0: arr[0].d ? arr[0].d[1] * CUN_CM : 1.2 } : null;
+}
+function showNeedleArrow(m) {
+  const r = drawNeedleArrows(m); if (!r) return;
+  const p = m.pos, n = m.n.clone().normalize(), mainDir = r.dir, L0 = r.L0;
   // look from the side so the arrow's depth and angle show (seen head-on a straight-in needle is only a dot)
-  if (mainDir) {
-    const tan = mainDir.clone().addScaledVector(n, -mainDir.dot(n));
-    let side = tan.lengthSq() > 1e-3 ? new THREE.Vector3().crossVectors(n, tan).normalize() : new THREE.Vector3().crossVectors(n, new THREE.Vector3(0, 1, 0));
-    if (side.lengthSq() < 1e-6) side = new THREE.Vector3(1, 0, 0); side.normalize();
-    if (side.x * (p.x || 1) < 0) side.negate();
-    const a50 = THREE.MathUtils.degToRad(52), L0 = arr[0].d ? arr[0].d[1] * CUN_CM : 1.2;
-    const v = n.clone().multiplyScalar(Math.cos(a50)).addScaledVector(side, Math.sin(a50)).normalize();
-    // frame the arrow itself (its middle), close enough that a 1~2cm needle reads clearly
-    const mid = p.clone().addScaledVector(mainDir, L0 / 2);
-    flyToPoint({ pt: m.pt, pos: mid, v, side: m.side }, THREE.MathUtils.clamp(0.4 + L0 * 0.12, 0.5, 1.0), true);
-  }
+  const tan = mainDir.clone().addScaledVector(n, -mainDir.dot(n));
+  let side = tan.lengthSq() > 1e-3 ? new THREE.Vector3().crossVectors(n, tan).normalize() : new THREE.Vector3().crossVectors(n, new THREE.Vector3(0, 1, 0));
+  if (side.lengthSq() < 1e-6) side = new THREE.Vector3(1, 0, 0); side.normalize();
+  if (side.x * (p.x || 1) < 0) side.negate();
+  const a50 = THREE.MathUtils.degToRad(52);
+  const v = n.clone().multiplyScalar(Math.cos(a50)).addScaledVector(side, Math.sin(a50)).normalize();
+  // frame the arrow itself (its middle), close enough that a 1~2cm needle reads clearly
+  const mid = p.clone().addScaledVector(mainDir, L0 / 2);
+  flyToPoint({ pt: m.pt, pos: mid, v, side: m.side }, THREE.MathUtils.clamp(0.4 + L0 * 0.12, 0.5, 1.0), true);
   requestRender();
 }
 
