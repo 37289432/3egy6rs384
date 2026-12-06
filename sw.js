@@ -1,5 +1,5 @@
 // offline cache: the model and libraries are kept after the first visit; the page itself is refreshed from the network when online
-const CACHE = 'atlas-93ce61da4f';
+const CACHE = 'atlas-aa055e171d';
 const CORE = ['./', 'index.html', 'anatomy.bin.gz?v=94d2ae3a75', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 const LIBS = ['https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js',
   'https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js'];
@@ -13,6 +13,7 @@ self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  if (url.pathname.endsWith('/version.txt')) return;   // the page's version check always asks the network, never the cache
   const isPage = req.mode === 'navigate' || url.pathname.endsWith('/index.html');
   if (isPage) {
     // network first, so a new version shows up as soon as it is online

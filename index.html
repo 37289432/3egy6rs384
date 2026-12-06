@@ -2901,6 +2901,36 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 </script>
 
 <script>
+// auto-update: a tab that comes back after being hidden for 30+ minutes checks the deployed version and reloads at once if it is newer
+// (BUILD, version.txt and the cache name in sw.js are set together by tools/bump-version.py before each deploy)
+(function () {
+  var BUILD = 'aa055e171d';
+  var AWAY = 30 * 60 * 1000;
+  var hiddenAt = document.hidden ? Date.now() : 0;
+  function check() {
+    if (!BUILD || location.protocol === 'file:') return;
+    fetch('version.txt?t=' + Date.now(), { cache: 'no-store' }).then(function (r) { return r.ok ? r.text() : ''; }).then(function (v) {
+      v = v.trim();
+      if (!/^[0-9a-f]{6,40}$/.test(v) || v === BUILD) return;
+      try {   // reload once per new version, so a mismatched deploy can never keep reloading
+        if (sessionStorage.getItem('atlas-reloaded-for') === v) return;
+        sessionStorage.setItem('atlas-reloaded-for', v);
+      } catch (e) {}
+      location.reload();
+    }).catch(function () {});
+  }
+  function back() {
+    if (hiddenAt && Date.now() - hiddenAt >= AWAY) check();
+    hiddenAt = 0;
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) hiddenAt = hiddenAt || Date.now(); else back();
+  });
+  addEventListener('pageshow', function (e) { if (e.persisted && !document.hidden) back(); });
+})();
+</script>
+
+<script>
 // visit log: one anonymous row per page open (time is added by the sheet; device, browser, screen size, referring site, user agent). No IP or name is sent.
 // to leave one of your own devices out, open the site once with ?nolog=1 on it (?nolog=0 puts it back)
 (function () {
