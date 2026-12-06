@@ -2899,5 +2899,70 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 </script>
+
+<script>
+// visit log: one anonymous row per page open (time is added by the sheet; device, browser, screen size, referring site, user agent). No IP or name is sent.
+// to leave one of your own devices out, open the site once with ?nolog=1 on it (?nolog=0 puts it back)
+(function () {
+  var LOG_URL = 'https://script.google.com/macros/s/AKfycbyR8FEw_TplATER7rVnjJC5aPXfS9asIZQrW7rm34P_gqf_g3Ii77AvGsHxHsCzsLUfKQ/exec';
+  var KEY = 'atlas-nolog';
+  function toast(msg) {
+    var el = document.createElement('div');
+    el.textContent = msg;
+    el.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483647;padding:10px 16px;border-radius:10px;background:rgba(22,26,25,.92);color:#fff;font:14px/1.4 system-ui,sans-serif;pointer-events:none';
+    document.body.appendChild(el);
+    setTimeout(function () { el.remove(); }, 3000);
+  }
+  try {
+    var q = new URLSearchParams(location.search);
+    if (q.has('nolog')) {
+      var off = q.get('nolog') !== '0';
+      if (off) localStorage.setItem(KEY, '1'); else localStorage.removeItem(KEY);
+      q.delete('nolog');
+      var s = q.toString();
+      history.replaceState(history.state, '', location.pathname + (s ? '?' + s : '') + location.hash);
+      toast(off ? '이 기기는 접속 기록에서 빠져요' : '이 기기도 다시 기록돼요');
+    }
+    if (localStorage.getItem(KEY)) return;
+  } catch (e) {}
+  var ua = navigator.userAgent || '';
+  if (!LOG_URL || location.hostname !== '37289432.github.io' || navigator.webdriver ||
+      /bot\/|bot;|crawl|spider|slurp|headless|lighthouse/i.test(ua)) return;
+  function device() {
+    if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+    if (/iPhone|iPod/.test(ua)) return 'iPhone';
+    if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android 폰' : 'Android 태블릿';
+    if (/Windows/.test(ua)) return 'Windows PC';
+    if (/Macintosh/.test(ua)) return 'Mac';
+    if (/CrOS/.test(ua)) return 'Chromebook';
+    if (/Linux/.test(ua)) return 'Linux PC';
+    return '기타';
+  }
+  function browser() {   // in-app browsers first: they also carry Chrome/Safari in their user agent
+    if (/KAKAOTALK/i.test(ua)) return '카카오톡 안';
+    if (/NAVER\(inapp/.test(ua)) return '네이버 앱 안';
+    if (/Instagram/.test(ua)) return '인스타그램 안';
+    if (/SamsungBrowser/.test(ua)) return '삼성 인터넷';
+    if (/Whale\//.test(ua)) return '웨일';
+    if (/EdgA?\/|EdgiOS/.test(ua)) return 'Edge';
+    if (/Firefox|FxiOS/.test(ua)) return 'Firefox';
+    if (/CriOS|Chrome\//.test(ua)) return 'Chrome';
+    if (/Safari/.test(ua)) return 'Safari';
+    return '기타';
+  }
+  function from() {
+    try { return document.referrer ? new URL(document.referrer).host : ''; } catch (e) { return ''; }
+  }
+  function send() {
+    var d = { k: 'atlas', device: device(), browser: browser(), screen: screen.width + '×' + screen.height, ref: from(), ua: ua };
+    try {
+      fetch(LOG_URL, { method: 'POST', mode: 'no-cors', credentials: 'omit', keepalive: true, body: JSON.stringify(d) }).catch(function () {});
+    } catch (e) {}
+  }
+  function later() { setTimeout(send, 1000); }
+  if (document.prerendering) document.addEventListener('prerenderingchange', later, { once: true });
+  else later();
+})();
+</script>
 </body>
 </html>
