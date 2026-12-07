@@ -234,9 +234,10 @@ body {
 .nd-tag { font: 700 12px/1 var(--font-ui); padding: 4px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); }
 .ex-rec { font-size: 11.5px; color: var(--muted); line-height: 1.35; flex: 1 1 10em; }
 .ex-link { margin-left: auto; font: 12px var(--font-ui); color: var(--muted); background: none; border: 0; text-decoration: underline; cursor: pointer; padding: 4px; }
-.ex-cycle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.ex-cycle { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: 12px; color: var(--muted); }
 .ex-bar { flex: 1 1 40px; max-width: 160px; height: 4px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
 .ex-bar i { display: block; height: 100%; background: var(--accent); }
+.ex-bar.again i { background: #d23b3b; }
 #toggle-quiz[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .qz-modes button:focus-visible, .qz-choices button:focus-visible, .qz-actions button:focus-visible, .qz-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -2426,21 +2427,34 @@ const EXAM_REG = [
   { k: 'leg', no: 2, name: '다리', c: '#1f9d55' },
   { k: 'head', no: 3, name: '얼굴·머리·목', c: '#d23b3b' },
   { k: 'trunk', no: 4, name: '몸통', c: '#8a5a2b' }].filter(r => ACU.points.some(p => p.ex && p.ex[0] === r.k));
-const exam = { items: null, active: -1, scope: 'all', draw: 'random', recent: [], stats: {}, done: new Set(), note: '', timer: { phase: 3, remain: 180, running: false, last: 0 }, iv: null };
+const exam = { items: null, active: -1, scope: 'all', draw: 'random', recent: [], stats: {}, done: new Set(), wrong: {}, note: '', timer: { phase: 3, remain: 180, running: false, last: 0 }, iv: null };
 try {
   exam.recent = JSON.parse(localStorage.getItem('atlas-exam-recent') || '[]'); exam.scope = localStorage.getItem('atlas-exam-scope') || 'all';
   exam.draw = localStorage.getItem('atlas-exam-draw') || 'random'; exam.stats = JSON.parse(localStorage.getItem('atlas-exam-stats') || '{}');
   exam.done = new Set(JSON.parse(localStorage.getItem('atlas-exam-done') || '[]'));
+  const w = JSON.parse(localStorage.getItem('atlas-exam-wrong') || '{}'); if (w && typeof w === 'object' && !Array.isArray(w)) exam.wrong = w;
 } catch (e) {}
 if (!['random', 'review', 'cycle'].includes(exam.draw)) exam.draw = 'random';
 // per point: [times asked, times missed] (a wrong tap or 정답 보기 counts as missed)
 function examRecord(code, ok) {
   const s = exam.stats[code] || (exam.stats[code] = [0, 0]); s[0]++; if (!ok) s[1]++;
   try { localStorage.setItem('atlas-exam-stats', JSON.stringify(exam.stats)); } catch (e) {}
-  if (exam.draw === 'cycle') { exam.done.add(code); examSaveDone(); }
+  if (exam.draw === 'cycle') {   // a miss this round (wrong spot or 정답 보기) is 1 until the point is answered right, then 0
+    exam.done.add(code);
+    if (!ok) exam.wrong[code] = 1; else if (code in exam.wrong) exam.wrong[code] = 0;
+    examSaveDone();
+  }
 }
-// 전부 한 번씩: the points answered (or shown with 정답 보기) in this round; a point left unanswered comes back later in the round
-function examSaveDone() { try { localStorage.setItem('atlas-exam-done', JSON.stringify([...exam.done])); } catch (e) {} }
+// 전부 한 번씩: every point in range comes up once (answered, or shown with 정답 보기; one left unanswered comes back later),
+// then the points missed in that pass keep coming back until each is answered right; only then does a new round start
+function examSaveDone() {
+  try { localStorage.setItem('atlas-exam-done', JSON.stringify([...exam.done])); localStorage.setItem('atlas-exam-wrong', JSON.stringify(exam.wrong)); } catch (e) {}
+}
+function examCycleState() {
+  const all = EXAM_REG.flatMap(r => examPool(r.k));
+  const n = all.filter(p => exam.done.has(p.code)).length, missed = all.filter(p => p.code in exam.wrong).length, open = all.filter(p => exam.wrong[p.code] === 1).length;
+  return { total: all.length, n, missed, open, phase: !all.length ? 'empty' : n < all.length ? 'first' : open ? 'again' : 'end' };
+}
 function missWeight(p) {
   // 오답 반복: a point missed often comes up much more often; one answered right every time keeps the base chance
   const s = exam.stats[p.code]; if (!s || !s[1]) return 1;
@@ -2453,14 +2467,18 @@ function examPool(reg) {
 function examDraw() {
   const review = exam.draw === 'review', cycle = exam.draw === 'cycle', prev = new Set((exam.items || []).filter(i => i.pt).map(i => i.pt.code));
   const avoid = review || cycle ? prev : new Set(exam.recent);
-  let anyMiss = false, lap = false;
+  let anyMiss = false, note = '', again = false;
   let pools = EXAM_REG.map(r => examPool(r.k));
   if (cycle) {
-    let left = pools.map(c => c.filter(p => !exam.done.has(p.code)));
-    if (left.every(c => !c.length) && pools.some(c => c.length)) {   // every point in range has come up once: the next round starts
-      pools.forEach(c => c.forEach(p => exam.done.delete(p.code))); examSaveDone(); left = pools; lap = true;
+    const st = examCycleState();
+    if (st.phase === 'first') pools = pools.map(c => c.filter(p => !exam.done.has(p.code)));   // a region whose points have all come up sits out
+    else if (st.phase === 'again') {   // the pass is over: only this round's misses, each until it is answered right
+      if (!(exam.items || []).some(i => i.again)) note = `한 바퀴 다 돌았어요. 틀린 ${st.open}혈은 맞힐 때까지 다시 나와요.`;
+      pools = pools.map(c => c.filter(p => exam.wrong[p.code] === 1)); again = true;
+    } else if (st.phase === 'end') {   // every point came up and every miss has since been answered right: a new round
+      pools.forEach(c => c.forEach(p => { exam.done.delete(p.code); delete exam.wrong[p.code]; })); examSaveDone();
+      note = st.missed ? '틀린 혈까지 전부 맞혔어요. 여기서부터 새 바퀴예요.' : '한 바퀴를 하나도 안 틀리고 돌았어요. 여기서부터 새 바퀴예요.';
     }
-    pools = left;   // a region whose points have all come up sits out until the round ends
   }
   exam.items = EXAM_REG.map((r, ri) => {
     let cand = pools[ri]; const fresh = cand.filter(p => !avoid.has(p.code)); if (fresh.length) cand = fresh;
@@ -2469,15 +2487,14 @@ function examDraw() {
       const w = cand.map(missWeight); if (w.some(x => x > 1)) anyMiss = true;
       let t = Math.random() * w.reduce((a, b) => a + b, 0); pt = cand.find((p, k) => (t -= w[k]) < 0) || cand[cand.length - 1];
     } else pt = cand[Math.floor(Math.random() * cand.length)];
-    if (!pt) return { r, pt: null, fin: cycle && examPool(r.k).length > 0 };
+    if (!pt) return { r, pt: null, fin: cycle && examPool(r.k).length > 0, again };
     const insts = INST.filter(m => m.pt === pt);
-    return { r, pt, inst: insts[Math.floor(Math.random() * insts.length)], state: 'todo', dist: 0 };
+    return { r, pt, inst: insts[Math.floor(Math.random() * insts.length)], state: 'todo', dist: 0, again };
   });
   exam.recent = exam.items.filter(i => i.pt).map(i => i.pt.code).concat(exam.recent).slice(0, 30);
   try { localStorage.setItem('atlas-exam-recent', JSON.stringify(exam.recent)); } catch (e) {}
   exam.active = -1; examTimerReset();
-  exam.note = review && !anyMiss ? '아직 틀린 기록이 없어서 이번엔 무작위로 뽑았어요.'
-    : lap ? '범위 안의 혈이 전부 한 번씩 나왔어요. 여기서부터 다시 한 바퀴예요.' : '';
+  exam.note = review && !anyMiss ? '아직 틀린 기록이 없어서 이번엔 무작위로 뽑았어요.' : note;
 }
 /* timer */
 function examBeep() {
@@ -2537,7 +2554,7 @@ function examRender(extra) {
     if (mark) head.append(el('span', 'ex-st ' + it.state, mark));
     b.append(head);
     if (it.pt) b.append(el('b', null, xcode(it.pt.code)), el('span', 'ex-name', it.pt.ko));
-    else b.append(el('span', 'ex-name', it.fin ? '이번 바퀴 끝' : '이 범위에 혈이 없어요'));
+    else b.append(el('span', 'ex-name', it.fin ? (it.again ? '다 맞혔어요' : '이번 바퀴 끝') : '이 범위에 혈이 없어요'));
     b.disabled = !it.pt;
     b.addEventListener('click', () => examActivate(i));
     cards.append(b);
@@ -2553,12 +2570,18 @@ function examRender(extra) {
   dm.append(seg, el('span', 'ex-rec', examRecordText()));
   box.append(tm, dm);
   if (exam.draw === 'cycle') {
-    const all = EXAM_REG.flatMap(r => examPool(r.k)), n = all.filter(p => exam.done.has(p.code)).length;
-    const cy = el('div', 'ex-cycle');
-    const bar = el('span', 'ex-bar'), fill = el('i'); fill.style.width = (all.length ? 100 * n / all.length : 0) + '%'; bar.append(fill);
+    const st = examCycleState(), cy = el('div', 'ex-cycle');
+    const txt = st.phase === 'first' ? `이번 바퀴 ${st.n} / ${st.total}혈` + (st.open ? ` · 틀림 ${st.open}` : '')
+      : st.phase === 'again' ? `틀린 혈 다시 · ${st.missed - st.open} / ${st.missed}혈 맞힘`
+      : st.phase === 'end' ? (st.missed ? '이번 바퀴 끝 · 틀린 혈도 다 맞힘' : '이번 바퀴 끝 · 전부 맞힘') : '이 범위에 혈이 없어요';
+    const frac = st.phase === 'first' ? st.n / st.total : st.phase === 'again' ? (st.missed - st.open) / st.missed : st.phase === 'end' ? 1 : 0;
+    const bar = el('span', 'ex-bar' + (st.phase === 'again' ? ' again' : '')), fill = el('i'); fill.style.width = 100 * frac + '%'; bar.append(fill);
     const re = el('button', 'ex-link', '처음부터'); re.type = 'button';
-    re.addEventListener('click', () => { if (!exam.done.size) return; exam.done.clear(); examSaveDone(); if (poseKey) setPose(null); examDraw(); examShow(); });
-    cy.append(el('span', null, `이번 바퀴 ${n} / ${all.length}혈` + (all.length && n === all.length ? ' · 전부 나왔어요' : '')), bar, re);
+    re.addEventListener('click', () => {
+      if (!exam.done.size && !Object.keys(exam.wrong).length) return;
+      exam.done.clear(); exam.wrong = {}; examSaveDone(); if (poseKey) setPose(null); examDraw(); examShow();
+    });
+    cy.append(el('span', null, txt), bar, re);
     box.append(cy);
   }
   box.append(cards);
@@ -2655,7 +2678,7 @@ function examTap(x, y) {
   quizTap.material.color.set(it.state === 'ok' ? 0x1f9d55 : 0xd23b3b); quizTap.visible = true;
   examReveal(it, false);
 }
-window.__exam = { exam, examActivate, examDraw, examShow };
+window.__exam = { exam, examActivate, examDraw, examShow, examRecord, examReveal };
 /* needling method shown with every quiz answer: the kinds named in the lecture text as tags, then the text itself */
 const NEEDLE_KINDS = [[/直刺|직자/, '직자'], [/斜刺|사자/, '사자'], [/橫刺|平刺|횡자|평자/, '횡자'], [/透刺|투자/, '투자'], [/點刺|점자|出血|출혈/, '점자·출혈']];
 function needleText(t) {
@@ -2931,7 +2954,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 // auto-update: a tab that comes back after being hidden for 30+ minutes checks the deployed version and reloads at once if it is newer
 // (BUILD, version.txt and the cache name in sw.js are set together by tools/bump-version.py before each deploy)
 (function () {
-  var BUILD = '732596dea6';
+  var BUILD = '16b07574ea';
   var AWAY = 30 * 60 * 1000;
   var hiddenAt = document.hidden ? Date.now() : 0;
   function check() {
