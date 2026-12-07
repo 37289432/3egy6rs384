@@ -234,6 +234,9 @@ body {
 .nd-tag { font: 700 12px/1 var(--font-ui); padding: 4px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); }
 .ex-rec { font-size: 11.5px; color: var(--muted); line-height: 1.35; flex: 1 1 10em; }
 .ex-link { margin-left: auto; font: 12px var(--font-ui); color: var(--muted); background: none; border: 0; text-decoration: underline; cursor: pointer; padding: 4px; }
+.ex-cycle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.ex-bar { flex: 1 1 40px; max-width: 160px; height: 4px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
+.ex-bar i { display: block; height: 100%; background: var(--accent); }
 #toggle-quiz[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .qz-modes button:focus-visible, .qz-choices button:focus-visible, .qz-actions button:focus-visible, .qz-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -2423,16 +2426,21 @@ const EXAM_REG = [
   { k: 'leg', no: 2, name: '다리', c: '#1f9d55' },
   { k: 'head', no: 3, name: '얼굴·머리·목', c: '#d23b3b' },
   { k: 'trunk', no: 4, name: '몸통', c: '#8a5a2b' }].filter(r => ACU.points.some(p => p.ex && p.ex[0] === r.k));
-const exam = { items: null, active: -1, scope: 'all', draw: 'random', recent: [], stats: {}, note: '', timer: { phase: 3, remain: 180, running: false, last: 0 }, iv: null };
+const exam = { items: null, active: -1, scope: 'all', draw: 'random', recent: [], stats: {}, done: new Set(), note: '', timer: { phase: 3, remain: 180, running: false, last: 0 }, iv: null };
 try {
   exam.recent = JSON.parse(localStorage.getItem('atlas-exam-recent') || '[]'); exam.scope = localStorage.getItem('atlas-exam-scope') || 'all';
   exam.draw = localStorage.getItem('atlas-exam-draw') || 'random'; exam.stats = JSON.parse(localStorage.getItem('atlas-exam-stats') || '{}');
+  exam.done = new Set(JSON.parse(localStorage.getItem('atlas-exam-done') || '[]'));
 } catch (e) {}
+if (!['random', 'review', 'cycle'].includes(exam.draw)) exam.draw = 'random';
 // per point: [times asked, times missed] (a wrong tap or 정답 보기 counts as missed)
 function examRecord(code, ok) {
   const s = exam.stats[code] || (exam.stats[code] = [0, 0]); s[0]++; if (!ok) s[1]++;
   try { localStorage.setItem('atlas-exam-stats', JSON.stringify(exam.stats)); } catch (e) {}
+  if (exam.draw === 'cycle') { exam.done.add(code); examSaveDone(); }
 }
+// 전부 한 번씩: the points answered (or shown with 정답 보기) in this round; a point left unanswered comes back later in the round
+function examSaveDone() { try { localStorage.setItem('atlas-exam-done', JSON.stringify([...exam.done])); } catch (e) {} }
 function missWeight(p) {
   // 오답 반복: a point missed often comes up much more often; one answered right every time keeps the base chance
   const s = exam.stats[p.code]; if (!s || !s[1]) return 1;
@@ -2443,24 +2451,33 @@ function examPool(reg) {
   return ACU.points.filter(p => p.ex && p.ex[0] === reg && (exam.scope === 'all' || (exam.scope === 'f' ? p.ex[1] : p.ex[1] || p.ex[2])));
 }
 function examDraw() {
-  const review = exam.draw === 'review', prev = new Set((exam.items || []).filter(i => i.pt).map(i => i.pt.code));
-  const avoid = review ? prev : new Set(exam.recent);
-  let anyMiss = false;
-  exam.items = EXAM_REG.map(r => {
-    let cand = examPool(r.k); const fresh = cand.filter(p => !avoid.has(p.code)); if (fresh.length) cand = fresh;
+  const review = exam.draw === 'review', cycle = exam.draw === 'cycle', prev = new Set((exam.items || []).filter(i => i.pt).map(i => i.pt.code));
+  const avoid = review || cycle ? prev : new Set(exam.recent);
+  let anyMiss = false, lap = false;
+  let pools = EXAM_REG.map(r => examPool(r.k));
+  if (cycle) {
+    let left = pools.map(c => c.filter(p => !exam.done.has(p.code)));
+    if (left.every(c => !c.length) && pools.some(c => c.length)) {   // every point in range has come up once: the next round starts
+      pools.forEach(c => c.forEach(p => exam.done.delete(p.code))); examSaveDone(); left = pools; lap = true;
+    }
+    pools = left;   // a region whose points have all come up sits out until the round ends
+  }
+  exam.items = EXAM_REG.map((r, ri) => {
+    let cand = pools[ri]; const fresh = cand.filter(p => !avoid.has(p.code)); if (fresh.length) cand = fresh;
     let pt;
     if (review) {
       const w = cand.map(missWeight); if (w.some(x => x > 1)) anyMiss = true;
       let t = Math.random() * w.reduce((a, b) => a + b, 0); pt = cand.find((p, k) => (t -= w[k]) < 0) || cand[cand.length - 1];
     } else pt = cand[Math.floor(Math.random() * cand.length)];
-    if (!pt) return { r, pt: null };
+    if (!pt) return { r, pt: null, fin: cycle && examPool(r.k).length > 0 };
     const insts = INST.filter(m => m.pt === pt);
     return { r, pt, inst: insts[Math.floor(Math.random() * insts.length)], state: 'todo', dist: 0 };
   });
   exam.recent = exam.items.filter(i => i.pt).map(i => i.pt.code).concat(exam.recent).slice(0, 30);
   try { localStorage.setItem('atlas-exam-recent', JSON.stringify(exam.recent)); } catch (e) {}
   exam.active = -1; examTimerReset();
-  exam.note = review && !anyMiss ? '아직 틀린 기록이 없어서 이번엔 무작위로 뽑았어요.' : '';
+  exam.note = review && !anyMiss ? '아직 틀린 기록이 없어서 이번엔 무작위로 뽑았어요.'
+    : lap ? '범위 안의 혈이 전부 한 번씩 나왔어요. 여기서부터 다시 한 바퀴예요.' : '';
 }
 /* timer */
 function examBeep() {
@@ -2520,21 +2537,31 @@ function examRender(extra) {
     if (mark) head.append(el('span', 'ex-st ' + it.state, mark));
     b.append(head);
     if (it.pt) b.append(el('b', null, xcode(it.pt.code)), el('span', 'ex-name', it.pt.ko));
-    else b.append(el('span', 'ex-name', '이 범위에 혈이 없어요'));
+    else b.append(el('span', 'ex-name', it.fin ? '이번 바퀴 끝' : '이 범위에 혈이 없어요'));
     b.disabled = !it.pt;
     b.addEventListener('click', () => examActivate(i));
     cards.append(b);
   });
   const dm = el('div', 'ex-draw');
   const seg = el('div', 'qz-modes');
-  [['random', '완전 랜덤'], ['review', '오답 반복']].forEach(([k, t]) => {
+  [['random', '완전 랜덤'], ['review', '오답 반복'], ['cycle', '전부 한 번씩']].forEach(([k, t]) => {
     const b = el('button', null, t); b.type = 'button'; b.setAttribute('aria-pressed', String(exam.draw === k));
     b.addEventListener('click', () => { if (exam.draw === k) return; exam.draw = k; try { localStorage.setItem('atlas-exam-draw', k); } catch (e) {}
       if (poseKey) setPose(null); examDraw(); examShow(); });
     seg.append(b);
   });
   dm.append(seg, el('span', 'ex-rec', examRecordText()));
-  box.append(tm, dm, cards);
+  box.append(tm, dm);
+  if (exam.draw === 'cycle') {
+    const all = EXAM_REG.flatMap(r => examPool(r.k)), n = all.filter(p => exam.done.has(p.code)).length;
+    const cy = el('div', 'ex-cycle');
+    const bar = el('span', 'ex-bar'), fill = el('i'); fill.style.width = (all.length ? 100 * n / all.length : 0) + '%'; bar.append(fill);
+    const re = el('button', 'ex-link', '처음부터'); re.type = 'button';
+    re.addEventListener('click', () => { if (!exam.done.size) return; exam.done.clear(); examSaveDone(); if (poseKey) setPose(null); examDraw(); examShow(); });
+    cy.append(el('span', null, `이번 바퀴 ${n} / ${all.length}혈` + (all.length && n === all.length ? ' · 전부 나왔어요' : '')), bar, re);
+    box.append(cy);
+  }
+  box.append(cards);
   if (exam.note) box.append(el('p', 'qz-hint', exam.note));
   if (extra) box.append(extra);
   else if (exam.active < 0) box.append(el('p', 'qz-hint', '문항을 눌러 몸에서 위치를 찾아 탭하세요. 시험처럼 탐혈 과정을 말로 설명해 보면서 하면 좋아요.'));
@@ -2904,7 +2931,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 // auto-update: a tab that comes back after being hidden for 30+ minutes checks the deployed version and reloads at once if it is newer
 // (BUILD, version.txt and the cache name in sw.js are set together by tools/bump-version.py before each deploy)
 (function () {
-  var BUILD = 'aa055e171d';
+  var BUILD = '732596dea6';
   var AWAY = 30 * 60 * 1000;
   var hiddenAt = document.hidden ? Date.now() : 0;
   function check() {
